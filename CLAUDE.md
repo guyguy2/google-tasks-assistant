@@ -42,9 +42,9 @@ Key behaviors to preserve:
 
 ## Gotchas
 
-- `pyproject.toml` lists `openai` and `.env` holds `OPENAI_API_KEY`, but the current script imports neither — leftover from a dropped task-classification design (see `TODO.md`). Do not build on them without reason.
-- `prompt.md` mentions routing tasks to Todoist **or** Obsidian; the Obsidian path was cut in the 2026-06-29 revision and is unbuilt.
-- Scheduling (cron/launchd) is not configured — runs are manual today. `TODO.md` has ready-to-use entries.
+- Pure stdlib by design — `pyproject.toml` has `dependencies = []`. Keep it that way unless a feature genuinely needs a package.
+- `prompt.md` mentions routing tasks to Todoist **or** Obsidian; the Obsidian path was cut and the project is intentionally Todoist-only.
+- Scheduling is not installed — runs are manual today. Ready-to-edit templates live in `scheduling/` (launchd `.plist.example`, `cron.example`); neither is loaded. See `TODO.md`.
 
 ## References
 

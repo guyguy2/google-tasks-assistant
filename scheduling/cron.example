@@ -1,0 +1,7 @@
+# Cron scaffold for the Google Tasks -> Todoist assistant. PLACEHOLDER ONLY.
+# Not installed. To enable later, run `crontab -e` and add the line below.
+# Call run.sh (NOT raw python) so uv resolves the env. Note: cron does NOT
+# catch up on intervals missed while the machine was asleep; prefer launchd.
+#
+# Every 15 minutes:
+*/15 * * * * /path/to/google-tasks-assistant/run.sh >> /tmp/gtasks-todoist.log 2>&1

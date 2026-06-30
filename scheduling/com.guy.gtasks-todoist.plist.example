@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  launchd scaffold for the Google Tasks -> Todoist assistant. PLACEHOLDER ONLY.
+  Not installed. To enable later:
+    1. Edit the path below if the project moved.
+    2. cp this file (drop the .example suffix) to ~/Library/LaunchAgents/com.guy.gtasks-todoist.plist
+    3. launchctl load ~/Library/LaunchAgents/com.guy.gtasks-todoist.plist
+  Unload with: launchctl unload ~/Library/LaunchAgents/com.guy.gtasks-todoist.plist
+  launchd is preferred on macOS: it catches up after sleep/wake (cron does not).
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.guy.gtasks-todoist</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/path/to/google-tasks-assistant/run.sh</string>
+    </array>
+
+    <!-- Run every 15 minutes. -->
+    <key>StartInterval</key>
+    <integer>900</integer>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>/tmp/gtasks-todoist.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/gtasks-todoist.log</string>
+</dict>
+</plist>
