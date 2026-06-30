@@ -1,0 +1,622 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Plan: Google Tasks Personal Assistant</title>
+<style>
+  :root {
+    --bg:        #080D14;
+    --surface:   #0F1623;
+    --surface-2: #161E2E;
+    --border:    #1E2D42;
+    --text:      #E2E8F0;
+    --muted:     #94A3B8;
+    --dim:       #4B617A;
+    --teal:      #0EA5E9;
+    --violet:    #8B5CF6;
+    --emerald:   #10B981;
+    --amber:     #F59E0B;
+    --green:     #22C55E;
+    --red:       #EF4444;
+    --radius:    12px;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { scroll-behavior: smooth; }
+  body {
+    background:
+      radial-gradient(900px 500px at 70% -5%, rgba(14,165,233,0.08), transparent 55%),
+      radial-gradient(700px 400px at -5% 15%, rgba(139,92,246,0.07), transparent 50%),
+      radial-gradient(600px 400px at 90% 90%, rgba(16,185,129,0.05), transparent 50%),
+      var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.65;
+    font-size: 16px;
+    -webkit-font-smoothing: antialiased;
+  }
+  main { max-width: 940px; margin: 0 auto; padding: 60px 24px 120px; }
+
+  /* Header */
+  header { margin-bottom: 40px; }
+  header h1 {
+    font-size: clamp(1.8rem, 4vw, 2.6rem);
+    line-height: 1.1;
+    letter-spacing: -0.025em;
+    background: linear-gradient(110deg, var(--text) 20%, var(--teal) 55%, var(--violet));
+    -webkit-background-clip: text; background-clip: text;
+    -webkit-text-fill-color: transparent;
+    margin-bottom: 12px;
+  }
+  .tagline { color: var(--muted); font-size: 1.05rem; margin-bottom: 16px; }
+
+  details.meta {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px 18px;
+  }
+  details.meta summary {
+    cursor: pointer;
+    color: var(--muted);
+    font-size: 0.85rem;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    user-select: none;
+  }
+  details.meta dl {
+    display: grid;
+    grid-template-columns: max-content 1fr;
+    gap: 6px 20px;
+    margin-top: 14px;
+    font-size: 0.82rem;
+  }
+  details.meta dt { color: var(--dim); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+  details.meta dd { color: var(--muted); font-family: var(--mono); word-break: break-all; }
+
+  /* Sections */
+  section { margin-bottom: 52px; }
+  h2 {
+    font-size: 1.35rem;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    color: var(--text);
+    margin-bottom: 16px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  h3 { font-size: 1.1rem; font-weight: 600; color: var(--text); margin: 24px 0 12px; }
+  h4 { font-size: 0.95rem; font-weight: 600; color: var(--teal); margin: 20px 0 8px; }
+  p { color: var(--muted); margin-bottom: 12px; }
+
+  /* Figures / images */
+  figure {
+    margin: 24px 0;
+    text-align: center;
+  }
+  figure img {
+    max-width: 100%;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    display: block;
+    margin: 0 auto;
+  }
+  figcaption {
+    font-size: 0.8rem;
+    color: var(--dim);
+    margin-top: 8px;
+    font-style: italic;
+  }
+
+  /* Files section */
+  .files ul { list-style: none; padding: 0; }
+  .files li {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    padding: 8px 12px;
+    border-radius: 8px;
+    margin-bottom: 4px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    font-size: 0.88rem;
+    color: var(--muted);
+  }
+  .tag {
+    font-size: 0.7rem;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    padding: 2px 7px;
+    border-radius: 4px;
+    flex-shrink: 0;
+  }
+  .tag.existing { background: rgba(14,165,233,0.15); color: var(--teal); border: 1px solid rgba(14,165,233,0.25); }
+  .tag.new      { background: rgba(16,185,129,0.15); color: var(--emerald); border: 1px solid rgba(16,185,129,0.25); }
+  .files code { font-family: var(--mono); color: var(--text); font-size: 0.85em; }
+
+  /* Phase blocks */
+  .phase {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 28px 28px 24px;
+    margin-bottom: 28px;
+  }
+  .phase h3 {
+    font-size: 1.15rem;
+    margin-top: 0;
+    margin-bottom: 10px;
+    border: none;
+    padding: 0;
+  }
+  .phase > p { margin-bottom: 0; }
+
+  /* Checklist */
+  ul.checklist { list-style: none; padding: 0; margin: 8px 0 16px; }
+  ul.checklist li {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 6px 0;
+    border-bottom: 1px solid var(--border);
+    font-size: 0.88rem;
+    color: var(--muted);
+  }
+  ul.checklist li:last-child { border-bottom: none; }
+  ul.checklist code.status {
+    flex-shrink: 0;
+    font-size: 0.78rem;
+    font-family: var(--mono);
+    color: var(--dim);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 1px 6px;
+  }
+
+  /* General code */
+  code {
+    font-family: var(--mono);
+    font-size: 0.85em;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 1px 6px;
+    color: var(--teal);
+  }
+  pre {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+    overflow-x: auto;
+    font-size: 0.82rem;
+    line-height: 1.6;
+    margin: 14px 0;
+    color: var(--text);
+    font-family: var(--mono);
+  }
+  pre code {
+    background: none;
+    border: none;
+    padding: 0;
+    color: inherit;
+    font-size: inherit;
+  }
+
+  /* Loop callout */
+  .loop {
+    margin-top: 18px;
+    padding: 12px 16px;
+    background: rgba(245,158,11,0.08);
+    border: 1px solid rgba(245,158,11,0.2);
+    border-radius: 8px;
+    font-size: 0.85rem;
+    color: var(--amber);
+  }
+
+  /* Validation section */
+  #validation ul.checklist li { background: var(--surface); padding: 8px 12px; border-radius: 8px; border: 1px solid var(--border); margin-bottom: 4px; }
+
+  /* Notes */
+  #notes table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.85rem;
+    margin: 16px 0;
+  }
+  #notes th {
+    text-align: left;
+    padding: 8px 12px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 0.78rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+  #notes td {
+    padding: 8px 12px;
+    border: 1px solid var(--border);
+    color: var(--muted);
+    vertical-align: top;
+  }
+  #notes td code { font-size: 0.8em; }
+
+  .callout {
+    padding: 14px 18px;
+    border-radius: var(--radius);
+    margin: 16px 0;
+    font-size: 0.88rem;
+    color: var(--muted);
+  }
+  .callout.info { background: rgba(14,165,233,0.07); border: 1px solid rgba(14,165,233,0.2); }
+  .callout.warn { background: rgba(245,158,11,0.07); border: 1px solid rgba(245,158,11,0.2); }
+  .callout strong { color: var(--text); }
+
+  /* Amendments */
+  #amendments details {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 16px;
+    margin-bottom: 8px;
+  }
+  #amendments summary {
+    cursor: pointer;
+    font-size: 0.88rem;
+    color: var(--muted);
+    user-select: none;
+  }
+
+  /* Image placeholder */
+  .img-placeholder {
+    width: 100%;
+    min-height: 160px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    background: var(--surface-2);
+    border: 2px dashed var(--border);
+    border-radius: var(--radius);
+    color: var(--dim);
+    font-size: 0.82rem;
+    font-family: var(--mono);
+    padding: 24px;
+    text-align: center;
+    line-height: 1.5;
+  }
+  .img-placeholder::before {
+    content: "[ image ]";
+    font-size: 1.1rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: var(--teal);
+    opacity: 0.5;
+  }
+
+  /* Flow diagram placeholder */
+  .flow-diagram {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 20px;
+    text-align: center;
+    font-family: var(--mono);
+    font-size: 0.82rem;
+    color: var(--muted);
+    line-height: 2;
+    margin: 16px 0;
+  }
+  .flow-diagram .arrow { color: var(--teal); }
+  .flow-diagram .box-teal  { color: var(--teal); font-weight: 600; }
+  .flow-diagram .box-violet { color: var(--violet); font-weight: 600; }
+  .flow-diagram .box-emerald { color: var(--emerald); font-weight: 600; }
+  .flow-diagram .box-amber { color: var(--amber); font-weight: 600; }
+</style>
+</head>
+<body>
+<main>
+
+  <!-- ===== HEADER + METADATA ===== -->
+  <header>
+    <h1>Plan: Google Tasks Personal Assistant</h1>
+    <p class="tagline">Poll Google Tasks on Android, push each new task to Todoist.</p>
+    <details class="meta">
+      <summary>Metadata</summary>
+      <dl>
+        <dt>created</dt>      <dd>2026-06-28T00:00:00Z</dd>
+        <dt>modified</dt>     <dd>2026-06-29T00:00:00Z (Todoist-only revision)</dd>
+        <dt>commits</dt>      <dd></dd>
+        <dt>agent name</dt>   <dd>claude-sonnet-4-6</dd>
+        <dt>session id</dt>   <dd>b79882a1-e37f-4f20-a0c9-6ef186d8e190</dd>
+        <dt>back refs</dt>    <dd>none</dd>
+        <dt>forward refs</dt> <dd>none</dd>
+      </dl>
+    </details>
+  </header>
+
+  <!-- Hero image -->
+  <figure>
+    <img src="google-tasks-personal-assistant/hero.png" alt="Android Google Tasks synced to Todoist">
+    <figcaption>Android Google Tasks synced to Todoist</figcaption>
+  </figure>
+
+  <!-- ===== PURPOSE ===== -->
+  <section id="purpose">
+    <h2>Purpose</h2>
+    <p>Build a minimal Python script that polls Google Tasks via <code>gws</code> and pushes each new task to Todoist via the <code>td</code> CLI. Pure stdlib, no third-party packages, no API keys. Run manually or on a schedule.</p>
+  </section>
+
+  <!-- ===== PROBLEM ===== -->
+  <section id="problem">
+    <h2>Problem</h2>
+    <p>The user adds tasks to Google Tasks on Android because it is the fastest input available on mobile. But their real task system lives in Todoist. Tasks pile up in Google Tasks, never reaching Todoist, requiring tedious manual re-entry.</p>
+    <figure>
+      <img src="google-tasks-personal-assistant/problem.png" alt="Tasks created on Android stay siloed in Google Tasks, never reaching Todoist">
+      <figcaption>Tasks created on Android stay siloed in Google Tasks, never reaching Todoist</figcaption>
+    </figure>
+  </section>
+
+  <!-- ===== SOLUTION ===== -->
+  <section id="solution">
+    <h2>Solution</h2>
+    <p>A single Python script runs <code>gws tasks tasks list</code> to fetch tasks, compares them against a local state file of already-synced IDs, and calls <code>td task add</code> for each new one. State is saved after every add, so a crash mid-run never re-adds an already-pushed task. The script is runnable on demand or wired to a cron/launchd schedule.</p>
+
+    <div class="flow-diagram">
+      <span class="box-teal">Google Tasks (Android)</span><br>
+      <span class="arrow">↓  gws tasks tasks list</span><br>
+      <span class="box-violet">assistant.py — new task detected (state.json)</span><br>
+      <span class="arrow">↓  td task add &lt;title&gt;</span><br>
+      <span class="box-emerald">Todoist</span>
+    </div>
+
+    <figure>
+      <img src="google-tasks-personal-assistant/solution.png" alt="Each new Google Task is pushed to Todoist">
+      <figcaption>Each new Google Task is pushed to Todoist</figcaption>
+    </figure>
+  </section>
+
+  <!-- ===== RELEVANT FILES ===== -->
+  <section id="files" class="files">
+    <h2>Relevant Files</h2>
+
+    <h3>Existing Files</h3>
+    <ul>
+      <li><span class="tag existing">existing</span> <code>/opt/homebrew/bin/gws</code> — Google Workspace CLI; provides <code>gws tasks tasks list</code> already authenticated</li>
+      <li><span class="tag existing">existing</span> <code>/opt/homebrew/bin/td</code> — Todoist CLI; used to create tasks via <code>td task add</code></li>
+      <li><span class="tag existing">existing</span> <code>~/.config/gws/credentials.enc</code> — gws auth credentials; no OAuth setup needed</li>
+    </ul>
+
+    <h3>New Files</h3>
+    <ul>
+      <li><span class="tag new">new</span> <code>src/assistant.py</code> — main script: poll Google Tasks, push new ones to Todoist (pure stdlib)</li>
+      <li><span class="tag new">new</span> <code>.gitignore</code> — excludes <code>state.json</code></li>
+      <li><span class="tag new">new</span> <code>state.json</code> — auto-created at runtime; persists seen task IDs (gitignored)</li>
+    </ul>
+  </section>
+
+  <!-- ===== IMPLEMENTATION PHASES ===== -->
+  <section id="phases">
+    <h2>Implementation Phases</h2>
+    <p><strong>IMPORTANT:</strong> Execute every phase and task step by step, in order, top to bottom.</p>
+    <p>Status markers: <code>[]</code> idle · <code>[wip]</code> in progress · <code>[x]</code> complete · <code>[f]</code> failed. All start as <code>[]</code>; the Build Plan workflow updates them as it works.</p>
+
+    <!-- Phase 1 -->
+    <div class="phase">
+      <h3><code class="status">[]</code> Phase 1: Project Scaffolding</h3>
+      <p>Create the project layout in <code>/path/to/google-tasks-assistant</code>. The script is pure Python stdlib (<code>json</code>, <code>subprocess</code>, <code>pathlib</code>) — no third-party packages, no <code>uv add</code>, no API keys, no <code>.env</code>.</p>
+
+      <h4>1. Create directories and ignore file</h4>
+      <ul class="checklist">
+        <li><code class="status">[]</code> Run <code>mkdir -p /path/to/google-tasks-assistant/src</code> to ensure the src directory exists</li>
+        <li><code class="status">[]</code> Create or update <code>.gitignore</code> to exclude <code>state.json</code></li>
+      </ul>
+
+      <h4>2. Testing Strategy</h4>
+      <p>Verify the runtime and external CLIs are reachable.</p>
+      <ul class="checklist">
+        <li><code class="status">[]</code> <code>python3 --version</code> — confirms Python 3.9+ (needs <code>list[dict]</code> / <code>str | None</code> syntax)</li>
+        <li><code class="status">[]</code> <code>command -v gws &amp;&amp; command -v td</code> — confirms both CLIs are on PATH</li>
+      </ul>
+      <div class="loop">
+        🔁 <strong>Do not exit this phase until every box above is checked.</strong>
+        If any command fails, fix the cause and re-run — loop until all pass.
+      </div>
+    </div>
+
+    <!-- Phase 2 -->
+    <div class="phase">
+      <h3><code class="status">[]</code> Phase 2: Core Script</h3>
+      <p>Write <code>src/assistant.py</code> — the complete poll-and-push logic in one file, pure stdlib.</p>
+
+      <h4>1. Write src/assistant.py</h4>
+      <p>Create the file with this exact content:</p>
+      <pre><code>"""Google Tasks personal assistant: pushes new Google Tasks to Todoist."""
+
+import json
+import subprocess
+from pathlib import Path
+
+STATE_FILE = Path(__file__).parent.parent / "state.json"
+TASKLIST = "@default"  # "My Tasks" list ID
+
+
+def load_seen() -> set:
+    if STATE_FILE.exists():
+        return set(json.loads(STATE_FILE.read_text()).get("seen", []))
+    return set()
+
+
+def save_seen(seen: set) -> None:
+    STATE_FILE.write_text(json.dumps({"seen": sorted(seen)}, indent=2))
+
+
+def fetch_tasks() -> list[dict]:
+    params = {"tasklist": TASKLIST, "showCompleted": False}
+    result = subprocess.run(
+        ["gws", "tasks", "tasks", "list", "--params", json.dumps(params), "--format", "json"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(result.stdout).get("items", [])
+
+
+def send_to_todoist(title: str) -> None:
+    subprocess.run(["td", "task", "add", title], check=True)
+
+
+def sync() -> None:
+    seen = load_seen()
+    synced = 0
+
+    for task in fetch_tasks():
+        tid = task.get("id")
+        title = (task.get("title") or "").strip()
+        if not title or tid in seen:
+            continue
+
+        send_to_todoist(title)
+        seen.add(tid)
+        save_seen(seen)  # persist after every add — crash never re-adds
+        synced += 1
+        print(f"  [todoist] {title}")
+
+    save_seen(seen)
+    print(f"Synced {synced} new task(s).")
+
+
+if __name__ == "__main__":
+    sync()</code></pre>
+
+      <h4>2. Testing Strategy</h4>
+      <p>Dry-run the script against live Google Tasks data. Verify the state file is created and pushes fire correctly.</p>
+      <ul class="checklist">
+        <li><code class="status">[]</code> <code>gws tasks tasks list --params '{"tasklist": "@default", "showCompleted": false}' --format json</code> — confirms gws returns tasks JSON with <code>items</code> array</li>
+        <li><code class="status">[]</code> <code>td task add "assistant test task $(date +%s)" &amp;&amp; echo ok</code> — confirms td CLI works</li>
+        <li><code class="status">[]</code> <code>python3 -c "import sys; sys.path.insert(0,'src'); from assistant import fetch_tasks; print(fetch_tasks()[:2])"</code> — confirms tasks fetched without error</li>
+        <li><code class="status">[]</code> <code>python3 src/assistant.py</code> — runs end-to-end; exits 0; prints "Synced N new task(s)."</li>
+        <li><code class="status">[]</code> <code>cat state.json</code> — confirms seen IDs were persisted</li>
+      </ul>
+      <div class="loop">
+        🔁 <strong>Do not exit this phase until every box above is checked.</strong>
+        If any command fails, fix the cause and re-run — loop until all pass.
+      </div>
+    </div>
+
+    <!-- Phase 3 -->
+    <div class="phase">
+      <h3><code class="status">[]</code> Phase 3: End-to-End Validation</h3>
+      <p>Add a test task to Google Tasks, run the assistant, and verify it lands in Todoist and is not re-added on a second run.</p>
+
+      <h4>1. Seed a test task</h4>
+      <ul class="checklist">
+        <li><code class="status">[]</code> On Android (or via <code>gws tasks tasks insert</code>) add a task, e.g. <em>"Buy milk and eggs"</em></li>
+      </ul>
+
+      <h4>2. Run and verify</h4>
+      <ul class="checklist">
+        <li><code class="status">[]</code> <code>python3 src/assistant.py</code> — should print <code>[todoist] Buy milk and eggs</code></li>
+        <li><code class="status">[]</code> <code>td task list</code> — confirm "Buy milk and eggs" appears in Todoist</li>
+        <li><code class="status">[]</code> Re-run <code>python3 src/assistant.py</code> — should print "Synced 0 new task(s)." (idempotent — already-seen tasks skipped)</li>
+      </ul>
+
+      <h4>3. Testing Strategy</h4>
+      <p>Confirm the push works and the state file prevents duplicate processing.</p>
+      <ul class="checklist">
+        <li><code class="status">[]</code> <code>python3 src/assistant.py</code> prints "Synced 0 new task(s)." on second run — proves idempotency</li>
+        <li><code class="status">[]</code> <code>cat state.json | python3 -c "import json,sys; s=json.load(sys.stdin); print(len(s['seen']), 'ids tracked')"</code> — confirms state grew</li>
+      </ul>
+      <div class="loop">
+        🔁 <strong>Do not exit this phase until every box above is checked.</strong>
+        If any command fails, fix the cause and re-run — loop until all pass.
+      </div>
+    </div>
+
+  </section>
+
+  <!-- ===== GLOBAL VALIDATION ===== -->
+  <section id="validation">
+    <h2>Validation Commands</h2>
+    <p>Execute these commands to validate the entire plan is complete:</p>
+    <ul class="checklist">
+      <li><code class="status">[]</code> <code>python3 src/assistant.py</code> — exits 0, no exceptions</li>
+      <li><code class="status">[]</code> <code>cat state.json | python3 -m json.tool</code> — valid JSON with "seen" array</li>
+      <li><code class="status">[]</code> Todoist contains the task pushed by the assistant</li>
+      <li><code class="status">[]</code> Second run prints "Synced 0 new task(s)." — no duplicates</li>
+    </ul>
+    <div class="loop">
+      🔁 <strong>The plan is not complete until every box is checked and every command passes. If for some reason a step is not possible to complete, mark it with [f] and move on if possible.</strong>
+    </div>
+  </section>
+
+  <!-- ===== NOTES ===== -->
+  <section id="notes">
+    <h2>Notes</h2>
+
+    <h3>Scheduling (optional)</h3>
+    <p>Run the assistant on a schedule so new tasks sync automatically without manual intervention.</p>
+    <p><strong>cron (simplest):</strong> cron runs with a minimal <code>PATH</code> that excludes <code>/opt/homebrew/bin</code>, so <code>gws</code> and <code>td</code> will not be found unless PATH is set explicitly.</p>
+    <pre><code># crontab -e — run every 15 minutes
+*/15 * * * * PATH=/opt/homebrew/bin:/usr/bin:/bin cd /path/to/google-tasks-assistant &amp;&amp; python3 src/assistant.py >> /tmp/assistant.log 2>&amp;1</code></pre>
+    <p><strong>launchd (recommended on macOS — survives sleep/wake):</strong> Create a plist in <code>~/Library/LaunchAgents/com.guy.tasks-assistant.plist</code> with <code>StartInterval</code> set to <code>900</code> (15 min) and an <code>EnvironmentVariables</code> dict setting <code>PATH</code> to include <code>/opt/homebrew/bin</code>. Use <code>launchctl load</code> to activate.</p>
+
+    <h3>Tasklist Selection</h3>
+    <p><code>TASKLIST</code> is hardcoded to the "My Tasks" list ID (<code>@default</code>). To poll a different list, replace it with the ID from:</p>
+    <pre><code>gws tasks tasklists list --format json</code></pre>
+    <p>The ID is the <code>id</code> field in the JSON response (e.g. <code>MDI0MjUy...</code>).</p>
+
+    <h3>Dependencies</h3>
+    <p>No Python packages. The script imports only the standard library (<code>json</code>, <code>subprocess</code>, <code>pathlib</code>) and shells out to two CLIs.</p>
+
+    <h3>External CLI tools</h3>
+    <table>
+      <tr>
+        <th>Tool</th><th>Path</th><th>Role</th>
+      </tr>
+      <tr>
+        <td><code>gws</code></td><td><code>/opt/homebrew/bin/gws</code></td><td>Fetch Google Tasks; already authenticated</td>
+      </tr>
+      <tr>
+        <td><code>td</code></td><td><code>/opt/homebrew/bin/td</code></td><td>Create Todoist tasks</td>
+      </tr>
+    </table>
+
+    <div class="callout info">
+      <strong>Note on task status:</strong> the script passes <code>showCompleted: false</code>, so tasks already checked off on the phone are not pushed to Todoist. Only open, non-seen tasks are added.
+    </div>
+
+    <div class="callout warn">
+      <strong>state.json grows unbounded.</strong> After months of use, the <code>seen</code> array may accumulate thousands of IDs. This is harmless (JSON parse is fast), but you can periodically trim old IDs if desired.
+    </div>
+
+    <figure>
+      <img src="google-tasks-personal-assistant/notes-schedule.png" alt="Schedule the assistant with cron or launchd for automatic 15-minute polling">
+      <figcaption>Schedule the assistant with cron or launchd for automatic 15-minute polling</figcaption>
+    </figure>
+  </section>
+
+  <!-- ===== AMENDMENTS ===== -->
+  <section id="amendments">
+    <h2>Amendments</h2>
+    <details>
+      <summary>2026-06-29T00:00:00Z — Simplified to Todoist-only</summary>
+      <p>Removed Claude classification and the Obsidian destination: every new Google Task now goes straight to Todoist. Dropped the <code>anthropic</code> and <code>python-dotenv</code> dependencies, the <code>.env</code>/<code>.env.example</code> files, and the <code>ANTHROPIC_API_KEY</code> — the script is now pure stdlib. Fixed the project directory (<code>idd/tmp</code> → <code>idd/tmp-skills</code>) and the <code>td</code> path (<code>~/.local/bin</code> → <code>/opt/homebrew/bin</code>). Fixed the duplicate-task bug by saving <code>state.json</code> after every push instead of once at the end. Added <code>showCompleted: false</code> so checked-off tasks are not pushed, and a PATH note for cron/launchd so <code>gws</code>/<code>td</code> resolve under a minimal scheduler environment.</p>
+    </details>
+    <details>
+      <summary>2026-06-29T00:00:00Z — Image placeholders made visible</summary>
+      <p>Replaced invisible HTML comment image slots with styled `.img-placeholder` div boxes so they render in the browser. Added `.img-placeholder` CSS rule with dashed border, teal label, and subject text. No images generated yet.</p>
+    </details>
+  </section>
+
+</main>
+</body>
+</html>

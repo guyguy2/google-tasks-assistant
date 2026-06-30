@@ -1,0 +1,13 @@
+# Local dedup state (runtime data)
+state.json
+
+# Secrets
+.env
+
+# Python environment / caches
+.venv/
+__pycache__/
+*.py[cod]
+
+# macOS
+.DS_Store
