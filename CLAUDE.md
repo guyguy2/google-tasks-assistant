@@ -24,12 +24,15 @@ There are no tests, linters, or build step.
 Single module: `src/assistant.py`. Flow is `sync()`:
 
 1. `fetch_tasks()` shells out to `gws tasks tasks list` (Google Workspace CLI), filtering `showCompleted: false`.
-2. For each task not already in the seen-set, `send_to_todoist()` shells out to `td task add <title> --due <date>` (Todoist CLI).
+2. For each task not already in the seen-set:
+   - If the title matches `WALMART_TRIGGER` (contains "walmart" or "add to cart", case-insensitive), `add_to_cart()` strips the trigger phrase from the title and shells out to `osascript walmart_cart.applescript <item>` (drives the user's real, logged-in Chrome — see `.claude/skills/walmart-cart/SKILL.md`) instead of pushing to Todoist.
+   - Otherwise, `send_to_todoist()` shells out to `td task add <title> --due <date>` (Todoist CLI).
 3. The task ID is recorded so it is never pushed twice.
 
 Key behaviors to preserve:
 
 - **Dedup state** lives in `state.json` at the project root (`{"seen": [taskId, ...]}`). It is the only persistence and is **gitignored**. `save_seen()` is called after *every* successful push, so a crash mid-run never re-adds or loses an already-pushed task — re-running is always safe.
+- **Walmart routing:** tasks are exclusive-or between Todoist and the cart — a Walmart-flavored task never also gets a Todoist entry. `add_to_cart()` requires the user's actual Chrome running and logged into walmart.com; it is not headless-safe the way `gws`/`td` calls are.
 - **Auth recovery:** if `gws` returns `authError`/`insufficientPermissions`, `fetch_tasks()` runs `gws auth login --services tasks` once and retries. Other errors propagate as raw `CalledProcessError` (intentional, KISS).
 - **Due date:** Google `due` is truncated to `YYYY-MM-DD`; tasks with no due date default to today.
 - **Tasklist** defaults to the hardcoded `TASKLIST` ("My Tasks" list ID) and is overridable via `argv[1]` / `sync(tasklist)`.
@@ -39,6 +42,7 @@ Key behaviors to preserve:
 - `gws` — Google Workspace CLI, authenticated for the `tasks` scope.
 - `td` — Todoist CLI, configured with the user's account.
 - `uv` — runs the script and manages the `.venv`.
+- `osascript` (macOS) — drives Chrome for Walmart-flavored tasks; requires Chrome running and logged into walmart.com. See `WALMART_SCRIPT` in `src/assistant.py`.
 
 ## Gotchas
 

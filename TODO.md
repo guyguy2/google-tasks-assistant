@@ -21,3 +21,8 @@ Plan reference: `specs/google-tasks-personal-assistant.html`.
 
 - **No error handling.** A `gws`/`td` failure surfaces a raw `CalledProcessError`. Re-running is always safe: state is saved after every successful push, so a crash never re-adds or loses an already-pushed task. Revisit (add logging) once running unattended on a schedule.
 - **`state.json` grows unbounded.** Harmless for a long time; trim old IDs if it ever matters.
+
+---
+
+Future enhancements
+More actions on to-do list, like edit an existing task.
