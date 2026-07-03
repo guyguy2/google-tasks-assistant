@@ -16,6 +16,9 @@ Plan reference: `specs/google-tasks-personal-assistant.html`.
 - [ ] **Decide on scheduling.** Manual-only today (run `./run.sh` by hand). Scaffolds are committed in `scheduling/` — pick one and install when ready:
   - `scheduling/com.guy.gtasks-todoist.plist.example` — launchd, recommended on macOS (catches up after sleep/wake).
   - `scheduling/cron.example` — simpler, but skips intervals missed during sleep.
+- [ ] **Pre-fetch Todoist tasks.** Cache the list of active tasks *once* before entering the sync loop to avoid calling `td task list --json` on every item ($O(N)$ CLI calls).
+- [ ] **Timestamped logging.** Integrate Python's `logging` module so `/tmp/gtasks-todoist.log` has proper timestamps.
+- [ ] **TTY checks for Auth Prompts.** Check `sys.stdout.isatty()` before running interactive commands (like GWS auth login retries) to prevent silent hangs in background execution.
 
 ## Known limitations (accepted, KISS)
 
@@ -25,4 +28,5 @@ Plan reference: `specs/google-tasks-personal-assistant.html`.
 ---
 
 Future enhancements
-More actions on to-do list, like edit an existing task.
+- [ ] **OS-level notifications**: Trigger native macOS notifications for successful syncs, Walmart cart additions, and auth failures.
+- [ ] **`state.json` pruning**: Automatically prune old seen Google Task IDs (e.g., older than 30 days) to keep the file compact.
