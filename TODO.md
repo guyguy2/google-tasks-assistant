@@ -5,11 +5,14 @@ Plan reference: `specs/google-tasks-personal-assistant.html`.
 
 ## Current state
 
-- Core script implemented and run end-to-end (`state.json` tracks 4 synced task IDs).
+- Core script implemented and run end-to-end (`state.json` tracks synced task IDs).
 - `run.sh` wraps execution with `uv run`; forwards an optional tasklist ID argument.
 - `assistant.py` accepts an optional tasklist override (`sync(tasklist)` / `argv[1]`), defaulting to the hardcoded "My Tasks" list.
 - Pure stdlib, zero third-party deps (`pyproject.toml` `dependencies = []`).
-- Git initialized (`main`); `.env`, `state.json`, `.venv` are gitignored.
+- Git initialized (`main`); `.env`, `state.json`, `.venv`, and `logs/` are gitignored.
+- Daily timestamped logging implemented under the project root (`logs/YYYY-MM-DD.log`).
+- Launchd plist configuration generated and loaded to run every 20 minutes on business days and hours.
+- Comprehensive mock-based unit tests implemented in `tests/test_assistant.py`.
 
 ## Actionable
 
@@ -21,7 +24,7 @@ Plan reference: `specs/google-tasks-personal-assistant.html`.
 
 ## Known limitations (accepted, KISS)
 
-- **No error handling.** A `gws`/`td` failure surfaces a raw `CalledProcessError`. Re-running is always safe: state is saved after every successful push, so a crash never re-adds or loses an already-pushed task. Revisit (add logging) once running unattended on a schedule.
+- **Keyring/Interactive Auth in non-TTY**: Since background daemon/scheduler execution runs in non-interactive environments, automated OAuth re-authentication is prevented via TTY checks and exits cleanly to avoid hanging. Manual execution is required to refresh auth if tokens expire.
 - **`state.json` grows unbounded.** Harmless for a long time; trim old IDs if it ever matters.
 
 ---
