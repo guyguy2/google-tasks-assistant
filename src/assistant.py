@@ -155,6 +155,35 @@ def fetch_tasks(tasklist: str = TASKLIST) -> list[dict]:
         sys.exit(f"Error parsing task list JSON: {je}")
 
 
+def fetch_todoist_tasks() -> dict[str, dict]:
+    logger.info("Pre-fetching all active Todoist tasks...")
+    try:
+        result = subprocess.run(
+            ["td", "task", "list", "--json"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        data = json.loads(result.stdout)
+        if isinstance(data, dict):
+            tasks = data.get("results", []) or data.get("items", []) or []
+        else:
+            tasks = data if isinstance(data, list) else []
+
+        todoist_cache = {}
+        for task in tasks:
+            content = task.get("content", "") or ""
+            key = content.strip().lower()
+            if key:
+                todoist_cache[key] = task
+        logger.info(f"Successfully pre-fetched {len(todoist_cache)} active Todoist task(s).")
+        return todoist_cache
+    except Exception as e:
+        logger.warning(f"Failed to pre-fetch Todoist tasks: {e}")
+        print(f"Warning: Failed to pre-fetch Todoist tasks: {e}")
+        return {}
+
+
 def find_todoist_task(title: str) -> dict | None:
     logger.info(f"Searching Todoist for task with title: '{title}'")
     try:
@@ -183,9 +212,13 @@ def find_todoist_task(title: str) -> dict | None:
     return None
 
 
-def send_to_todoist(title: str, due: str | None, notes: str | None = None) -> None:
+def send_to_todoist(title: str, due: str | None, notes: str | None = None, todoist_cache: dict | None = None) -> None:
     due_date = due[:10] if due else date.today().isoformat()
-    existing_task = find_todoist_task(title)
+    
+    if todoist_cache is not None:
+        existing_task = todoist_cache.get(title.strip().lower())
+    else:
+        existing_task = find_todoist_task(title)
 
     if existing_task:
         task_id = existing_task["id"]
@@ -216,6 +249,13 @@ def send_to_todoist(title: str, due: str | None, notes: str | None = None) -> No
                 subprocess.run(cmd, check=True)
                 logger.info(f"Successfully updated Todoist task {task_id}.")
                 print(f"  [todoist] (updated) {title}")
+                
+                # Update in-memory cache
+                if todoist_cache is not None:
+                    key = title.strip().lower()
+                    if key in todoist_cache:
+                        todoist_cache[key]["description"] = new_desc
+                        todoist_cache[key]["due"] = {"date": due_date}
             except subprocess.CalledProcessError as e:
                 err_msg = _parse_error_message(e)
                 logger.error(f"Failed to update Todoist task {task_id}: {err_msg}")
@@ -234,6 +274,16 @@ def send_to_todoist(title: str, due: str | None, notes: str | None = None) -> No
             subprocess.run(cmd, check=True)
             logger.info(f"Successfully created Todoist task.")
             print(f"  [todoist] (created) {title}")
+            
+            # Update in-memory cache
+            if todoist_cache is not None:
+                key = title.strip().lower()
+                todoist_cache[key] = {
+                    "id": "new_task_placeholder",
+                    "content": title,
+                    "description": notes.strip() if notes else "",
+                    "due": {"date": due_date}
+                }
         except subprocess.CalledProcessError as e:
             err_msg = _parse_error_message(e)
             logger.error(f"Failed to create Todoist task: {err_msg}")
@@ -259,6 +309,18 @@ def sync(tasklist: str = TASKLIST) -> None:
         synced = 0
         tasks = fetch_tasks(tasklist)
 
+        # Pre-fetch Todoist tasks *only* if we have unseen, non-Walmart tasks to process
+        unseen_todoist_tasks = [
+            t for t in tasks
+            if t.get("id") not in seen
+            and (t.get("title") or "").strip()
+            and not WALMART_TRIGGER.search(t.get("title", ""))
+        ]
+
+        todoist_cache = {}
+        if unseen_todoist_tasks:
+            todoist_cache = fetch_todoist_tasks()
+
         for task in tasks:
             tid = task.get("id")
             title = (task.get("title") or "").strip()
@@ -279,7 +341,7 @@ def sync(tasklist: str = TASKLIST) -> None:
                 print(f"  [walmart] {item_name}")
             else:
                 logger.info("Routing task to Todoist.")
-                send_to_todoist(title, task.get("due"), task.get("notes"))
+                send_to_todoist(title, task.get("due"), task.get("notes"), todoist_cache)
 
             seen.add(tid)
             save_seen(seen)

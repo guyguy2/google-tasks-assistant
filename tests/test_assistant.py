@@ -167,16 +167,34 @@ class TestAssistant(unittest.TestCase):
         assistant.add_to_cart("apples")
         mock_run.assert_called_once_with(["osascript", assistant.WALMART_SCRIPT, "apples"], check=True)
 
+    @patch("subprocess.run")
+    def test_fetch_todoist_tasks_success(self, mock_run):
+        mock_result = MagicMock()
+        mock_result.stdout = json.dumps([
+            {"id": "td1", "content": "Buy bread"},
+            {"id": "td2", "content": "Clean room"}
+        ])
+        mock_run.return_value = mock_result
+
+        cache = assistant.fetch_todoist_tasks()
+        self.assertEqual(len(cache), 2)
+        self.assertIn("buy bread", cache)
+        self.assertIn("clean room", cache)
+
+    @patch("assistant.fetch_todoist_tasks")
     @patch("assistant.fetch_tasks")
     @patch("assistant.send_to_todoist")
     @patch("assistant.add_to_cart")
-    def test_sync_flow(self, mock_add, mock_send, mock_fetch):
+    def test_sync_flow(self, mock_add, mock_send, mock_fetch, mock_fetch_td):
         # Set up 3 tasks: one already seen, one Walmart, one Todoist
         mock_fetch.return_value = [
             {"id": "task_seen", "title": "Already done task"},
             {"id": "task_walmart", "title": "Buy walmart milk"},
             {"id": "task_todoist", "title": "Call Bob", "due": "2026-07-04T00:00:00Z", "notes": "Urgent"}
         ]
+
+        # Configure mocked pre-fetch to return empty dict
+        mock_fetch_td.return_value = {}
 
         # Seed the seen set
         assistant.save_seen({"task_seen"})
@@ -187,8 +205,8 @@ class TestAssistant(unittest.TestCase):
         # Verify Walmart routing (with space normalization)
         mock_add.assert_called_once_with("Buy milk")
 
-        # Verify Todoist routing
-        mock_send.assert_called_once_with("Call Bob", "2026-07-04T00:00:00Z", "Urgent")
+        # Verify Todoist routing (and passing of pre-fetched cache)
+        mock_send.assert_called_once_with("Call Bob", "2026-07-04T00:00:00Z", "Urgent", {})
 
         # Verify state is updated with newly processed tasks
         seen = assistant.load_seen()
