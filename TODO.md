@@ -17,8 +17,9 @@ Plan reference: `specs/google-tasks-personal-assistant.html`.
   - `scheduling/com.guy.gtasks-todoist.plist.example` — launchd, recommended on macOS (catches up after sleep/wake).
   - `scheduling/cron.example` — simpler, but skips intervals missed during sleep.
 - [ ] **Pre-fetch Todoist tasks.** Cache the list of active tasks *once* before entering the sync loop to avoid calling `td task list --json` on every item ($O(N)$ CLI calls).
-- [ ] **Timestamped logging.** Integrate Python's `logging` module so `/tmp/gtasks-todoist.log` has proper timestamps.
-- [ ] **TTY checks for Auth Prompts.** Check `sys.stdout.isatty()` before running interactive commands (like GWS auth login retries) to prevent silent hangs in background execution.
+- [x] **Timestamped logging.** Implement daily logging under the project root's `logs/` directory (e.g. `logs/YYYY-MM-DD.log`) using Python's standard `logging` module.
+- [x] **TTY checks for Auth Prompts.** Check `sys.stdout.isatty()` before running interactive commands (like GWS auth login retries) to prevent silent hangs in background execution.
+- [x] **Unit Tests.** Implement a comprehensive unit test suite in `tests/test_assistant.py` with mock-based validation of GWS tasks, Todoist syncing, and Walmart routing.
 
 ## Known limitations (accepted, KISS)
 

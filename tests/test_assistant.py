@@ -1,0 +1,199 @@
+import unittest
+from unittest.mock import patch, MagicMock
+import json
+import tempfile
+from pathlib import Path
+from datetime import date
+
+# Import the module to test
+import sys
+sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+import assistant
+
+
+class TestAssistant(unittest.TestCase):
+
+    def setUp(self):
+        # Create a temporary directory for test environment
+        self.test_dir = tempfile.TemporaryDirectory()
+        self.state_file_path = Path(self.test_dir.name) / "state.json"
+
+        # Patch STATE_FILE in the assistant module
+        self.state_file_patcher = patch("assistant.STATE_FILE", self.state_file_path)
+        self.state_file_patcher.start()
+
+        # Patch logs directory to use a temp directory to avoid polluting actual logs
+        self.logs_patcher = patch("assistant.setup_logging")
+        self.mock_setup_logging = self.logs_patcher.start()
+
+        # Mock the logger
+        self.logger_patcher = patch("assistant.logger")
+        self.mock_logger = self.logger_patcher.start()
+
+    def tearDown(self):
+        self.state_file_patcher.stop()
+        self.logs_patcher.stop()
+        self.logger_patcher.stop()
+        self.test_dir.cleanup()
+
+    def test_load_seen_missing_file(self):
+        # If the file does not exist, it should return an empty set
+        if self.state_file_path.exists():
+            self.state_file_path.unlink()
+        seen = assistant.load_seen()
+        self.assertEqual(seen, set())
+        self.mock_logger.info.assert_called_with("No existing state file found; starting with empty seen set.")
+
+    def test_load_seen_existing_file(self):
+        # If the file exists, it should load the list and convert to set
+        data = {"seen": ["task1", "task2"]}
+        self.state_file_path.write_text(json.dumps(data))
+        seen = assistant.load_seen()
+        self.assertEqual(seen, {"task1", "task2"})
+
+    def test_load_seen_invalid_file(self):
+        # If the file is invalid JSON, it should log error and return empty set
+        self.state_file_path.write_text("invalid json")
+        seen = assistant.load_seen()
+        self.assertEqual(seen, set())
+        self.mock_logger.error.assert_called()
+
+    def test_save_seen(self):
+        assistant.save_seen({"task2", "task1"})
+        data = json.loads(self.state_file_path.read_text())
+        self.assertEqual(data, {"seen": ["task1", "task2"]})
+
+    def test_get_error_reason(self):
+        # Create a mock CompletedProcess/CalledProcessError
+        import subprocess
+        err_json = json.dumps({"error": {"reason": "authError", "message": "Access denied"}})
+
+        e = subprocess.CalledProcessError(1, "cmd", output=err_json, stderr="")
+        self.assertEqual(assistant._get_error_reason(e), "authError")
+        self.assertEqual(assistant._parse_error_message(e), "Access denied")
+
+        e2 = subprocess.CalledProcessError(1, "cmd", output="", stderr="Plain text error")
+        self.assertEqual(assistant._get_error_reason(e2), None)
+        self.assertEqual(assistant._parse_error_message(e2), "Plain text error")
+
+    @patch("subprocess.run")
+    def test_fetch_tasks_success(self, mock_run):
+        mock_result = MagicMock()
+        mock_result.stdout = json.dumps({"items": [{"id": "t1", "title": "Task 1"}]})
+        mock_run.return_value = mock_result
+
+        tasks = assistant.fetch_tasks("test_list")
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0]["id"], "t1")
+        mock_run.assert_called_once()
+        
+        # Verify test_list is inside --params json argument
+        params_arg = json.loads(mock_run.call_args[0][0][5])
+        self.assertEqual(params_arg["tasklist"], "test_list")
+
+    @patch("subprocess.run")
+    @patch("sys.stdout.isatty")
+    def test_fetch_tasks_auth_non_tty(self, mock_isatty, mock_run):
+        import subprocess
+        mock_isatty.return_value = False
+
+        # Configure subprocess.run to raise CalledProcessError on tasks list
+        err_json = json.dumps({"error": {"reason": "authError", "message": "Auth fail"}})
+        e = subprocess.CalledProcessError(1, "gws tasks list", output=err_json)
+        mock_run.side_effect = e
+
+        with self.assertRaises(SystemExit) as cm:
+            assistant.fetch_tasks()
+
+        self.assertIn("GWS auth issue. Run `gws auth login --services tasks` manually", str(cm.exception))
+        self.mock_logger.error.assert_called_with("Authentication required, but running in a non-interactive shell (no TTY). Cannot prompt for login.")
+
+    @patch("subprocess.run")
+    def test_find_todoist_task_found(self, mock_run):
+        mock_result = MagicMock()
+        mock_result.stdout = json.dumps([
+            {"id": "td1", "content": "Buy bread"},
+            {"id": "td2", "content": "Clean room"}
+        ])
+        mock_run.return_value = mock_result
+
+        task = assistant.find_todoist_task("Buy bread")
+        self.assertIsNotNone(task)
+        self.assertEqual(task["id"], "td1")
+
+    @patch("subprocess.run")
+    def test_find_todoist_task_not_found(self, mock_run):
+        mock_result = MagicMock()
+        mock_result.stdout = json.dumps([
+            {"id": "td1", "content": "Buy bread"}
+        ])
+        mock_run.return_value = mock_result
+
+        task = assistant.find_todoist_task("Go running")
+        self.assertIsNone(task)
+
+    @patch("assistant.find_todoist_task")
+    @patch("subprocess.run")
+    def test_send_to_todoist_create(self, mock_run, mock_find):
+        mock_find.return_value = None
+        assistant.send_to_todoist("New Task", due=None, notes="Some notes")
+
+        # Verify subprocess was called to add task
+        added_args = mock_run.call_args[0][0]
+        self.assertEqual(added_args[:3], ["td", "task", "add"])
+        self.assertIn("New Task", added_args)
+        self.assertIn("--description", added_args)
+        self.assertIn("Some notes", added_args)
+
+    @patch("assistant.find_todoist_task")
+    @patch("subprocess.run")
+    def test_send_to_todoist_update_notes(self, mock_run, mock_find):
+        mock_find.return_value = {
+            "id": "td123",
+            "content": "Existing Task",
+            "description": "Old notes",
+            "due": {"date": "2026-07-03"}
+        }
+        assistant.send_to_todoist("Existing Task", due=None, notes="New notes")
+
+        # Verify subprocess was called to update task description
+        updated_args = mock_run.call_args[0][0]
+        self.assertEqual(updated_args[:4], ["td", "task", "update", "td123"])
+        self.assertIn("--description", updated_args)
+        self.assertIn("Old notes\n\nNew notes", updated_args)
+
+    @patch("subprocess.run")
+    def test_add_to_cart(self, mock_run):
+        assistant.add_to_cart("apples")
+        mock_run.assert_called_once_with(["osascript", assistant.WALMART_SCRIPT, "apples"], check=True)
+
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.send_to_todoist")
+    @patch("assistant.add_to_cart")
+    def test_sync_flow(self, mock_add, mock_send, mock_fetch):
+        # Set up 3 tasks: one already seen, one Walmart, one Todoist
+        mock_fetch.return_value = [
+            {"id": "task_seen", "title": "Already done task"},
+            {"id": "task_walmart", "title": "Buy walmart milk"},
+            {"id": "task_todoist", "title": "Call Bob", "due": "2026-07-04T00:00:00Z", "notes": "Urgent"}
+        ]
+
+        # Seed the seen set
+        assistant.save_seen({"task_seen"})
+
+        # Run sync
+        assistant.sync()
+
+        # Verify Walmart routing (with space normalization)
+        mock_add.assert_called_once_with("Buy milk")
+
+        # Verify Todoist routing
+        mock_send.assert_called_once_with("Call Bob", "2026-07-04T00:00:00Z", "Urgent")
+
+        # Verify state is updated with newly processed tasks
+        seen = assistant.load_seen()
+        self.assertEqual(seen, {"task_seen", "task_walmart", "task_todoist"})
+
+
+if __name__ == "__main__":
+    unittest.main()
