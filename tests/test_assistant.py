@@ -427,6 +427,237 @@ class TestAssistant(unittest.TestCase):
             with self.subTest(query=query):
                 self.assertEqual(assistant.split_items(query), expected)
 
+    def test_extract_obsidian_question(self):
+        cases = [
+            ("Obsidian: what folders are in my vault?", "what folders are in my vault?"),
+            ("Ask Obsidian: summarize this week's notes", "summarize this week's notes"),
+            ("Ask obsidian what's my project structure", "what's my project structure"),
+            ("obsidian - what's for dinner tonight", "what's for dinner tonight"),
+            ("Obsidian", ""),
+            ("Obsidian?", ""),
+            ("Obsidian Vault", "Vault"),
+            ("what's the deal with obsidian sync conflicts", "what's the deal with sync conflicts"),
+        ]
+        for title, expected in cases:
+            with self.subTest(title=title):
+                self.assertEqual(assistant.extract_obsidian_question(title), expected)
+
+    @patch("subprocess.run")
+    def test_ask_obsidian_success(self, mock_run):
+        mock_run.return_value = MagicMock(
+            returncode=0,
+            stdout=json.dumps({"is_error": False, "result": "  Here are the folders.  "}),
+            stderr="",
+        )
+        with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "sk-test", "PATH": "/usr/bin"}, clear=False):
+            answer = assistant.ask_obsidian("What folders are in my vault?")
+
+        self.assertEqual(answer, "Here are the folders.")
+        args, kwargs = mock_run.call_args
+        argv = args[0]
+        self.assertEqual(argv[:3], ["claude", "-p", "What folders are in my vault?"])
+        self.assertIn("--tools", argv)
+        self.assertIn("Read,Glob,Grep", argv)
+        self.assertIn("--permission-mode", argv)
+        self.assertIn("dontAsk", argv)
+        self.assertIn("--add-dir", argv)
+        self.assertIn(assistant.OBSIDIAN_VAULT_DIR, argv)
+        self.assertIn("--output-format", argv)
+        self.assertIn("json", argv)
+        self.assertEqual(kwargs["cwd"], assistant.OBSIDIAN_VAULT_DIR)
+        self.assertEqual(kwargs["timeout"], assistant.OBSIDIAN_TIMEOUT_SECONDS)
+        self.assertNotIn("ANTHROPIC_API_KEY", kwargs["env"])
+        self.assertEqual(kwargs["env"].get("PATH"), "/usr/bin")
+
+    @patch("subprocess.run")
+    def test_ask_obsidian_nonzero_exit(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="boom")
+        with self.assertRaises(RuntimeError) as cm:
+            assistant.ask_obsidian("question")
+        self.assertIn("boom", str(cm.exception))
+
+    @patch("subprocess.run")
+    def test_ask_obsidian_timeout(self, mock_run):
+        import subprocess
+        mock_run.side_effect = subprocess.TimeoutExpired(cmd="claude", timeout=assistant.OBSIDIAN_TIMEOUT_SECONDS)
+        with self.assertRaises(RuntimeError) as cm:
+            assistant.ask_obsidian("question")
+        self.assertIn("timed out", str(cm.exception))
+
+    @patch("subprocess.run")
+    def test_ask_obsidian_is_error_true(self, mock_run):
+        mock_run.return_value = MagicMock(
+            returncode=0,
+            stdout=json.dumps({"is_error": True, "result": "Credit balance is too low"}),
+            stderr="",
+        )
+        with self.assertRaises(RuntimeError) as cm:
+            assistant.ask_obsidian("question")
+        self.assertIn("Credit balance is too low", str(cm.exception))
+
+    @patch("subprocess.run")
+    def test_ask_obsidian_malformed_json(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout="not json", stderr="")
+        with self.assertRaises(RuntimeError):
+            assistant.ask_obsidian("question")
+
+    @patch("subprocess.run")
+    def test_ask_obsidian_empty_result(self, mock_run):
+        mock_run.return_value = MagicMock(
+            returncode=0,
+            stdout=json.dumps({"is_error": False, "result": ""}),
+            stderr="",
+        )
+        with self.assertRaises(RuntimeError):
+            assistant.ask_obsidian("question")
+
+    def test_build_updated_notes_no_original(self):
+        result = assistant.build_updated_notes("", "The answer.")
+        self.assertEqual(result, "Obsidian answer:\nThe answer.")
+
+    def test_build_updated_notes_appends_to_existing(self):
+        result = assistant.build_updated_notes("What folders exist?", "Here they are.")
+        self.assertTrue(result.startswith("What folders exist?"))
+        self.assertIn("--- Obsidian answer ---", result)
+        self.assertTrue(result.endswith("Here they are."))
+
+    def test_build_updated_notes_truncates_answer_not_original(self):
+        original = "x" * 500
+        answer = "y" * 9000
+        result = assistant.build_updated_notes(original, answer)
+        self.assertLessEqual(len(result), assistant.GOOGLE_TASKS_NOTES_MAX_CHARS)
+        self.assertTrue(result.startswith(original))
+        self.assertIn("[truncated]", result)
+
+    def test_build_updated_notes_original_near_limit(self):
+        original = "x" * 8190
+        result = assistant.build_updated_notes(original, "some answer")
+        self.assertLessEqual(len(result), assistant.GOOGLE_TASKS_NOTES_MAX_CHARS)
+        self.mock_logger.warning.assert_called()
+
+    @patch("subprocess.run")
+    def test_mark_task_title_done_with_notes(self, mock_run):
+        assistant.mark_task_title_done("list123", "task456", "Obsidian: what's up", notes="The answer.")
+        args = mock_run.call_args[0][0]
+        body = json.loads(args[args.index("--json") + 1])
+        self.assertEqual(body, {"title": "Obsidian: what's up DONE", "notes": "The answer."})
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.ask_obsidian")
+    def test_sync_routes_obsidian_task_and_calls_ask_obsidian(self, mock_ask, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_obsidian", "title": "Obsidian: what folders are in my vault?"},
+        ]
+        mock_fetch_td.return_value = {}
+        mock_ask.return_value = "Here are the folders."
+
+        assistant.sync()
+
+        mock_ask.assert_called_once_with("what folders are in my vault?")
+        mock_mark_done.assert_called_once_with(
+            assistant.TASKLIST, "task_obsidian", "Obsidian: what folders are in my vault?",
+            notes="Obsidian answer:\nHere are the folders."
+        )
+        self.assertIn("task_obsidian", assistant.load_seen())
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.ask_obsidian")
+    def test_sync_obsidian_bare_title_uses_notes_as_question(self, mock_ask, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_bare", "title": "Obsidian", "notes": "What's my project structure?"},
+        ]
+        mock_fetch_td.return_value = {}
+        mock_ask.return_value = "It's organized by numbered folders."
+
+        assistant.sync()
+
+        mock_ask.assert_called_once_with("What's my project structure?")
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.ask_obsidian")
+    def test_sync_obsidian_title_and_notes_combined(self, mock_ask, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_combo", "title": "Obsidian: what's the deal here", "notes": "Focus on 04-Projects."},
+        ]
+        mock_fetch_td.return_value = {}
+        mock_ask.return_value = "answer"
+
+        assistant.sync()
+
+        question = mock_ask.call_args[0][0]
+        self.assertIn("what's the deal here", question)
+        self.assertIn("Focus on 04-Projects.", question)
+        self.assertLess(question.index("what's the deal here"), question.index("Focus on 04-Projects."))
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.ask_obsidian")
+    def test_sync_obsidian_no_question_anywhere_leaves_task_unseen(self, mock_ask, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_empty", "title": "Obsidian Vault"},
+        ]
+        mock_fetch_td.return_value = {}
+
+        assistant.sync()
+
+        mock_ask.assert_not_called()
+        mock_mark_done.assert_not_called()
+        self.assertNotIn("task_empty", assistant.load_seen())
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.ask_obsidian")
+    def test_sync_does_not_mark_task_seen_when_obsidian_action_fails(self, mock_ask, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_fail", "title": "Obsidian: will this work?"},
+        ]
+        mock_fetch_td.return_value = {}
+        mock_ask.side_effect = RuntimeError("claude -p timed out")
+
+        with self.assertRaises(RuntimeError):
+            assistant.sync()
+
+        mock_mark_done.assert_not_called()
+        self.assertNotIn("task_fail", assistant.load_seen())
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.ask_obsidian")
+    def test_sync_does_not_prefetch_todoist_when_only_obsidian_tasks_present(self, mock_ask, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_obsidian", "title": "Obsidian: what's up"},
+        ]
+        mock_ask.return_value = "answer"
+
+        assistant.sync()
+
+        mock_fetch_td.assert_not_called()
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.ask_obsidian")
+    @patch("assistant.add_to_cart")
+    def test_sync_walmart_wins_when_title_matches_both_triggers(self, mock_add, mock_ask, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_both", "title": "add obsidian book to walmart cart"},
+        ]
+        mock_fetch_td.return_value = {}
+
+        assistant.sync()
+
+        mock_add.assert_called_once()
+        mock_ask.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 import re
 import subprocess
 import sys
@@ -31,6 +32,19 @@ WALMART_TRIGGER = re.compile(
 # noise (e.g. "Walmart.", "Walmart Cart") with no actual item in it - in that
 # case the real item list lives in the task's notes/details instead.
 WALMART_BARE_LEFTOVERS = {"walmart", "cart", "walmart cart"}
+
+OBSIDIAN_VAULT_DIR = "~/Google Drive/My Drive/ObsidianVault"
+OBSIDIAN_TIMEOUT_SECONDS = 240  # ~10x the observed ~23s baseline; single attempt, no retry loop
+OBSIDIAN_MAX_BUDGET_USD = 2.00  # ~2.4x the observed ~$0.82 baseline; passed to `claude -p --max-budget-usd`
+OBSIDIAN_TRIGGER = re.compile(r"\bobsidian\b", re.IGNORECASE)
+# Leftover text extract_obsidian_question() can return when the title is pure
+# trigger noise ("Obsidian", "Obsidian Vault") with no real question - the question
+# then lives in notes instead. Mirrors WALMART_BARE_LEFTOVERS.
+OBSIDIAN_BARE_LEFTOVERS = {"", "vault", "notes", "note", "question", "query"}
+GOOGLE_TASKS_NOTES_MAX_CHARS = 8192  # documented Google Tasks API limit on Task.notes
+OBSIDIAN_ANSWER_HEADER = "\n\n--- Obsidian answer ---\n"
+OBSIDIAN_ANSWER_HEADER_BARE = "Obsidian answer:\n"
+OBSIDIAN_TRUNCATION_SUFFIX = "\n...[truncated]"
 
 
 def setup_logging() -> None:
@@ -406,6 +420,23 @@ def extract_walmart_item(title: str) -> str:
     # If we somehow stripped everything, fall back to normalized original title
     return item or re.sub(r"\s+", " ", title).strip()
 
+def extract_obsidian_question(title: str) -> str:
+    """Extracts the question text from an Obsidian-trigger task title. May return a
+    non-empty leftover that is itself noise (e.g. "Vault") - callers must additionally
+    check the result against OBSIDIAN_BARE_LEFTOVERS, mirroring extract_walmart_item's
+    WALMART_BARE_LEFTOVERS check."""
+    item = re.sub(r"\s+", " ", title).strip()
+
+    # "obsidian: <question>" / "obsidian - <question>" / "ask obsidian: <question>"
+    match = re.search(r"^(?:ask\s+)?obsidian\s*[:\-]\s*(.+)$", item, re.IGNORECASE)
+    if match:
+        return match.group(1).strip()
+
+    # No separator - strip the trigger word(s), see what's left.
+    stripped = re.sub(r"^ask\s+obsidian\b", "", item, flags=re.IGNORECASE)
+    stripped = re.sub(r"\bobsidian\b", "", stripped, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", stripped).strip(" ?.:-,")
+
 def split_items(item_str: str) -> list[str]:
     """Splits a query string containing multiple items by newlines, commas, semicolons, or conjunctions."""
     if "\n" in item_str:
@@ -513,13 +544,87 @@ def add_to_cart(items: list[str]) -> None:
     raise RuntimeError(f"Failed to add {items} to Walmart cart after {WALMART_MAX_ATTEMPTS} attempts.")
 
 
-def mark_task_title_done(tasklist: str, task_id: str, title: str) -> None:
+def ask_obsidian(question: str) -> str:
+    """Runs `claude -p` headless against the Obsidian vault and returns the answer text.
+    Raises RuntimeError on any failure - callers must NOT mark the originating task
+    done/seen when this raises (mirrors add_to_cart's contract: a raise means retry on
+    the next poll). Single attempt, no internal retry loop - each attempt costs real $."""
+    env = os.environ.copy()
+    env.pop("ANTHROPIC_API_KEY", None)  # force subscription/OAuth auth; a stray API key breaks this (verified)
+
+    argv = [
+        "claude", "-p", question,
+        "--tools", "Read,Glob,Grep",
+        "--permission-mode", "dontAsk",
+        "--add-dir", OBSIDIAN_VAULT_DIR,
+        "--output-format", "json",
+        "--no-session-persistence",
+        "--max-budget-usd", str(OBSIDIAN_MAX_BUDGET_USD),
+    ]
+
+    logger.info(f"Running claude -p against Obsidian vault. Question: {question!r}")
+    try:
+        result = subprocess.run(
+            argv,
+            cwd=OBSIDIAN_VAULT_DIR,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=OBSIDIAN_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"claude -p timed out after {OBSIDIAN_TIMEOUT_SECONDS}s for question: {question!r}")
+
+    if result.returncode != 0:
+        raise RuntimeError(f"claude -p exited {result.returncode}. stderr: {(result.stderr or '').strip()[:500]}")
+
+    try:
+        data = json.loads(result.stdout)
+    except json.JSONDecodeError as je:
+        raise RuntimeError(f"claude -p returned non-JSON output: {je}. stdout[:500]={result.stdout[:500]!r}")
+
+    if data.get("is_error"):
+        raise RuntimeError(f"claude -p reported an error: {data.get('result')!r}")
+
+    answer = (data.get("result") or "").strip()
+    if not answer:
+        raise RuntimeError("claude -p returned success but an empty result.")
+
+    logger.info(f"claude -p succeeded in {data.get('duration_ms', '?')}ms, cost ${data.get('total_cost_usd', '?')}")
+    return answer
+
+
+def build_updated_notes(original_notes: str, answer: str) -> str:
+    """Appends the Obsidian answer to existing notes (never replaces - the original
+    notes may themselves be the question, in the bare-title case). Truncates the
+    ANSWER, never the user's original notes, to stay within Google Tasks' documented
+    8192-character notes limit."""
+    original = (original_notes or "").strip()
+    prefix, header = (original, OBSIDIAN_ANSWER_HEADER) if original else ("", OBSIDIAN_ANSWER_HEADER_BARE)
+    combined = f"{prefix}{header}{answer}"
+
+    if len(combined) <= GOOGLE_TASKS_NOTES_MAX_CHARS:
+        return combined
+
+    budget = GOOGLE_TASKS_NOTES_MAX_CHARS - len(prefix) - len(header) - len(OBSIDIAN_TRUNCATION_SUFFIX)
+    if budget <= 0:
+        logger.warning("Original notes already at/near the 8192-char Tasks limit; cannot append Obsidian answer.")
+        return original[:GOOGLE_TASKS_NOTES_MAX_CHARS]
+
+    return f"{prefix}{header}{answer[:budget]}{OBSIDIAN_TRUNCATION_SUFFIX}"
+
+
+def mark_task_title_done(tasklist: str, task_id: str, title: str, notes: str | None = None) -> None:
     """Appends ' DONE' to the Google Task's title after it's been successfully synced.
-    Best-effort: the task is already pushed to Todoist/cart and marked seen by this
-    point, so a rename failure is logged and swallowed rather than failing the sync."""
+    If `notes` is not None, it's included in the same patch call (single combined gws
+    call) so the Obsidian answer lands atomically with the DONE rename.
+    Best-effort: the task is already pushed/asked and marked seen by this point, so a
+    patch failure (title and/or notes) is logged and swallowed rather than failing the sync."""
     new_title = f"{title} DONE"
     params = {"tasklist": tasklist, "task": task_id}
     body = {"title": new_title}
+    if notes is not None:
+        body["notes"] = notes
     try:
         subprocess.run(
             ["gws", "tasks", "tasks", "patch", "--params", json.dumps(params), "--json", json.dumps(body)],
@@ -527,10 +632,13 @@ def mark_task_title_done(tasklist: str, task_id: str, title: str) -> None:
             text=True,
             check=True,
         )
-        logger.info(f"Marked task {task_id} done in title: '{new_title}'")
+        logger.info(
+            f"Marked task {task_id} done in title: '{new_title}'"
+            + (" (notes updated)" if notes is not None else "")
+        )
     except subprocess.CalledProcessError as e:
         err_msg = _parse_error_message(e)
-        logger.warning(f"Failed to mark task {task_id} done in title: {err_msg}")
+        logger.warning(f"Failed to mark task {task_id} done in title/notes: {err_msg}")
 
 
 def sync(tasklist: str = TASKLIST) -> None:
@@ -548,6 +656,7 @@ def sync(tasklist: str = TASKLIST) -> None:
             if t.get("id") not in seen
             and (t.get("title") or "").strip()
             and not WALMART_TRIGGER.search(t.get("title", ""))
+            and not OBSIDIAN_TRIGGER.search(t.get("title", ""))
         ]
 
         todoist_cache = {}
@@ -565,6 +674,7 @@ def sync(tasklist: str = TASKLIST) -> None:
                 continue
 
             logger.info(f"Processing new task: '{title}' (ID: {tid})")
+            notes_for_done = None  # only the Obsidian branch sets this
             if WALMART_TRIGGER.search(title):
                 item_name = extract_walmart_item(title)
                 notes = (task.get("notes") or "").strip()
@@ -579,11 +689,32 @@ def sync(tasklist: str = TASKLIST) -> None:
                 add_to_cart(items)
                 for item in items:
                     print(f"  [walmart] {item}")
+            elif OBSIDIAN_TRIGGER.search(title):
+                notes = (task.get("notes") or "").strip()
+                title_question = extract_obsidian_question(title)
+                if title_question.strip(" ?.:-,").lower() in OBSIDIAN_BARE_LEFTOVERS:
+                    title_question = ""
+                question = f"{title_question}\n\n{notes}" if (title_question and notes) else (title_question or notes)
+
+                if not question:
+                    logger.info(
+                        f"Obsidian task '{title}' (ID: {tid}) has no question in title or "
+                        "notes yet; leaving unseen for a later poll."
+                    )
+                    continue  # not a failure - nothing to ask yet; no cost, no seen/DONE
+
+                logger.info(f"Task matches Obsidian trigger. Asking: {question!r}")
+                answer = ask_obsidian(question)
+                print(f"  [obsidian] {title}")
+                notes_for_done = build_updated_notes(notes, answer)
             else:
                 logger.info("Routing task to Todoist.")
                 send_to_todoist(title, task.get("due"), task.get("notes"), todoist_cache)
 
-            mark_task_title_done(tasklist, tid, title)
+            if notes_for_done is not None:
+                mark_task_title_done(tasklist, tid, title, notes=notes_for_done)
+            else:
+                mark_task_title_done(tasklist, tid, title)
             seen.add(tid)
             save_seen(seen)
             synced += 1
@@ -618,12 +749,20 @@ What is possible:
      open Google Chrome and add the item directly to your Walmart shopping
      cart, completely bypassing Todoist.
 
-  3. Automatic Authentication Recovery:
+  3. Obsidian Vault Q&A Routing:
+     Tasks containing "obsidian" (case-insensitive) have the rest of the
+     title (and/or notes) treated as a question, answered by running
+     `claude -p` headless, read-only, against the Obsidian vault. The
+     answer is appended to the task's notes (original notes preserved).
+     Bypasses both Todoist and Walmart. If no question is present yet,
+     the task is left unprocessed for a later poll rather than failed.
+
+  4. Automatic Authentication Recovery:
      If the Google Workspace CLI (gws) encounters authentication or permission
      issues, the assistant automatically prompts you to log in and re-authorize
      the 'tasks' scope.
 
-  4. Idempotency & De-duplication:
+  5. Idempotency & De-duplication:
      The assistant tracks processed task IDs in state.json and persists changes
      after each successfully processed task, preventing duplicates and ensuring
      runs are always safe to retry if interrupted.
@@ -636,7 +775,9 @@ Dependencies:
   - gws: Google Workspace CLI (authenticated for 'tasks' scope)
   - td: Todoist CLI (authenticated)
   - uv: To manage the Python environment and run the script
-  - osascript (macOS): Required for Chrome integration (Walmart auto-routing)""")
+  - osascript (macOS): Required for Chrome integration (Walmart auto-routing)
+  - claude: Claude Code CLI (subscription/OAuth login; used headless via -p
+    for Obsidian Vault Q&A routing)""")
 
 
 if __name__ == "__main__":

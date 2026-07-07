@@ -13,6 +13,7 @@ Plan reference: `specs/google-tasks-personal-assistant.html`.
 - Daily timestamped logging implemented under the project root (`logs/YYYY-MM-DD.log`).
 - Launchd plist configuration generated and loaded to run every 20 minutes on business days and hours.
 - Comprehensive mock-based unit tests implemented in `tests/test_assistant.py`.
+- Obsidian vault Q&A routing implemented: "obsidian"-titled tasks are answered via headless `claude -p` against the vault and the answer is appended to the task's notes.
 
 ## Actionable
 
@@ -26,6 +27,8 @@ Plan reference: `specs/google-tasks-personal-assistant.html`.
 
 - **Keyring/Interactive Auth in non-TTY**: Since background daemon/scheduler execution runs in non-interactive environments, automated OAuth re-authentication is prevented via TTY checks and exits cleanly to avoid hanging. Manual execution is required to refresh auth if tokens expire.
 - **`state.json` grows unbounded.** Harmless for a long time; trim old IDs if it ever matters.
+- **Obsidian `claude -p` auth under launchd is unverified.** Validated interactively (manual terminal run); unattended scheduled runs use the same subscription/OAuth login but that path hasn't been confirmed to work with no GUI session present. If Obsidian tasks never complete via the scheduled job, check this first.
+- **Obsidian retry cost.** Unlike Walmart's free local AppleScript retries, each `claude -p` attempt costs real money (~$0.82 observed, capped at `OBSIDIAN_MAX_BUDGET_USD` per call). A permanently-broken Obsidian task retries every ~20 minutes until fixed or noticed.
 
 ---
 
