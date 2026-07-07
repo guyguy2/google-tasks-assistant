@@ -262,16 +262,40 @@ class TestAssistant(unittest.TestCase):
             assistant.add_to_cart(["milk"])
         self.assertEqual(mock_run.call_count, assistant.WALMART_MAX_ATTEMPTS)
 
+    @patch("subprocess.run")
+    def test_mark_task_title_done_success(self, mock_run):
+        assistant.mark_task_title_done("list123", "task456", "Walmart.")
+
+        args = mock_run.call_args[0][0]
+        self.assertEqual(args[:4], ["gws", "tasks", "tasks", "patch"])
+        params = json.loads(args[args.index("--params") + 1])
+        self.assertEqual(params, {"tasklist": "list123", "task": "task456"})
+        body = json.loads(args[args.index("--json") + 1])
+        self.assertEqual(body, {"title": "Walmart. DONE"})
+
+    @patch("subprocess.run")
+    def test_mark_task_title_done_swallows_failure(self, mock_run):
+        import subprocess
+        mock_run.side_effect = subprocess.CalledProcessError(1, "gws", stderr="boom")
+
+        # Should not raise - rename is best-effort and shouldn't fail an otherwise-successful sync
+        assistant.mark_task_title_done("list123", "task456", "Walmart.")
+        self.mock_logger.warning.assert_called()
+
+    @patch("assistant.mark_task_title_done")
     @patch("assistant.fetch_todoist_tasks")
     @patch("assistant.fetch_tasks")
     @patch("assistant.add_to_cart")
-    def test_sync_does_not_mark_task_seen_when_walmart_action_fails(self, mock_add, mock_fetch, mock_fetch_td):
+    def test_sync_does_not_mark_task_seen_when_walmart_action_fails(self, mock_add, mock_fetch, mock_fetch_td, mock_mark_done):
         mock_fetch.return_value = [{"id": "task_fail", "title": "Buy walmart milk"}]
         mock_fetch_td.return_value = {}
         mock_add.side_effect = RuntimeError("Failed to add ['milk'] to Walmart cart after 3 attempts.")
 
         with self.assertRaises(RuntimeError):
             assistant.sync()
+
+        # mark_task_title_done must not run for a task whose Walmart action failed
+        mock_mark_done.assert_not_called()
 
         self.assertNotIn("task_fail", assistant.load_seen())
 
@@ -289,11 +313,12 @@ class TestAssistant(unittest.TestCase):
         self.assertIn("buy bread", cache)
         self.assertIn("clean room", cache)
 
+    @patch("assistant.mark_task_title_done")
     @patch("assistant.fetch_todoist_tasks")
     @patch("assistant.fetch_tasks")
     @patch("assistant.send_to_todoist")
     @patch("assistant.add_to_cart")
-    def test_sync_flow(self, mock_add, mock_send, mock_fetch, mock_fetch_td):
+    def test_sync_flow(self, mock_add, mock_send, mock_fetch, mock_fetch_td, mock_mark_done):
         # Set up 4 tasks: one already seen, two Walmart, one Todoist
         mock_fetch.return_value = [
             {"id": "task_seen", "title": "Already done task"},
@@ -319,9 +344,45 @@ class TestAssistant(unittest.TestCase):
         # Verify Todoist routing (and passing of pre-fetched cache)
         mock_send.assert_called_once_with("Call Bob", "2026-07-04T00:00:00Z", "Urgent", {})
 
+        # Verify title gets marked done for every newly-processed task (not the already-seen one)
+        self.assertEqual(mock_mark_done.call_count, 3)
+        mock_mark_done.assert_any_call(assistant.TASKLIST, "task_walmart", "Buy walmart milk")
+        mock_mark_done.assert_any_call(assistant.TASKLIST, "task_walmart_list", "add milk and bread to the cart")
+        mock_mark_done.assert_any_call(assistant.TASKLIST, "task_todoist", "Call Bob")
+
         # Verify state is updated with newly processed tasks
         seen = assistant.load_seen()
         self.assertEqual(seen, {"task_seen", "task_walmart", "task_walmart_list", "task_todoist"})
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.add_to_cart")
+    def test_sync_walmart_reads_items_from_notes(self, mock_add, mock_fetch, mock_fetch_td, mock_mark_done):
+        # Bare "Walmart." title carries no item; items live in notes, one per line.
+        mock_fetch.return_value = [
+            {"id": "task_notes", "title": "Walmart.", "notes": "milk\nbread"},
+        ]
+        mock_fetch_td.return_value = {}
+
+        assistant.sync()
+
+        mock_add.assert_called_once_with(["milk", "bread"])
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.add_to_cart")
+    def test_sync_walmart_combines_title_and_notes_items(self, mock_add, mock_fetch, mock_fetch_td, mock_mark_done):
+        # Title has real items too; notes items are appended, not a replacement.
+        mock_fetch.return_value = [
+            {"id": "task_both", "title": "Walmart Cart. Activia, gogurt", "notes": "cornflakes"},
+        ]
+        mock_fetch_td.return_value = {}
+
+        assistant.sync()
+
+        mock_add.assert_called_once_with(["Activia", "gogurt", "cornflakes"])
 
     def test_extract_walmart_item(self):
         cases = [
@@ -338,6 +399,9 @@ class TestAssistant(unittest.TestCase):
             ("Buy walmart milk", "milk"),
             ("walmart milk", "milk"),
             ("add to cart: pretzels", "pretzels"),
+            ("Walmart Cart. Activia, gogurt, cornflakes", "Activia, gogurt, cornflakes"),
+            ("Walmart Cart: milk, eggs", "milk, eggs"),
+            ("Walmart Cart - bread and butter", "bread and butter"),
             ("Walmart", "Walmart"),
         ]
         for title, expected in cases:
@@ -355,6 +419,9 @@ class TestAssistant(unittest.TestCase):
             ("pretzels; bananas; chocolate", ["pretzels", "bananas", "chocolate"]),
             ("milk and bread", ["milk", "bread"]),
             ("bread", ["bread"]),
+            ("milk\nbread", ["milk", "bread"]),
+            ("milk, eggs\nbread and butter", ["milk", "eggs", "bread", "butter"]),
+            ("mac and cheese\ncookies & cream", ["mac and cheese", "cookies & cream"]),
         ]
         for query, expected in cases:
             with self.subTest(query=query):

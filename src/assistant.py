@@ -27,6 +27,10 @@ WALMART_TRIGGER = re.compile(
     r"walmart|add\s+.*\s+to\s+(?:the\s+)?(?:walmart\s+)?cart|add\s+to\s+(?:the\s+)?(?:walmart\s+)?cart",
     re.IGNORECASE
 )
+# Leftover text extract_walmart_item() returns when the title is pure trigger
+# noise (e.g. "Walmart.", "Walmart Cart") with no actual item in it - in that
+# case the real item list lives in the task's notes/details instead.
+WALMART_BARE_LEFTOVERS = {"walmart", "cart", "walmart cart"}
 
 
 def setup_logging() -> None:
@@ -371,6 +375,12 @@ def extract_walmart_item(title: str) -> str:
     if match:
         return match.group(1).strip()
 
+    # 4b. Match "walmart cart" header followed by items, e.g.
+    # "Walmart Cart. Activia, gogurt, cornflakes" or "Walmart Cart: milk, eggs"
+    match = re.search(r"^walmart\s+cart\b[\s:.\-,]*(.+)$", item, re.IGNORECASE)
+    if match and match.group(1).strip():
+        return match.group(1).strip()
+
     # 5. Match "<something> on/at/from walmart" or "<something> walmart"
     match = re.search(r"^(.+?)\s+(?:on|at|from)?\s*walmart$", item, re.IGNORECASE)
     if match:
@@ -397,7 +407,15 @@ def extract_walmart_item(title: str) -> str:
     return item or re.sub(r"\s+", " ", title).strip()
 
 def split_items(item_str: str) -> list[str]:
-    """Splits a query string containing multiple items by commas or conjunctions."""
+    """Splits a query string containing multiple items by newlines, commas, semicolons, or conjunctions."""
+    if "\n" in item_str:
+        items = []
+        for line in item_str.split("\n"):
+            line = line.strip()
+            if line:
+                items.extend(split_items(line))
+        return items
+
     if ";" in item_str:
         parts = item_str.split(";")
     elif "," in item_str:
@@ -495,6 +513,26 @@ def add_to_cart(items: list[str]) -> None:
     raise RuntimeError(f"Failed to add {items} to Walmart cart after {WALMART_MAX_ATTEMPTS} attempts.")
 
 
+def mark_task_title_done(tasklist: str, task_id: str, title: str) -> None:
+    """Appends ' DONE' to the Google Task's title after it's been successfully synced.
+    Best-effort: the task is already pushed to Todoist/cart and marked seen by this
+    point, so a rename failure is logged and swallowed rather than failing the sync."""
+    new_title = f"{title} DONE"
+    params = {"tasklist": tasklist, "task": task_id}
+    body = {"title": new_title}
+    try:
+        subprocess.run(
+            ["gws", "tasks", "tasks", "patch", "--params", json.dumps(params), "--json", json.dumps(body)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        logger.info(f"Marked task {task_id} done in title: '{new_title}'")
+    except subprocess.CalledProcessError as e:
+        err_msg = _parse_error_message(e)
+        logger.warning(f"Failed to mark task {task_id} done in title: {err_msg}")
+
+
 def sync(tasklist: str = TASKLIST) -> None:
     setup_logging()
     logger.info(f"Starting sync process for tasklist ID: {tasklist}")
@@ -529,7 +567,14 @@ def sync(tasklist: str = TASKLIST) -> None:
             logger.info(f"Processing new task: '{title}' (ID: {tid})")
             if WALMART_TRIGGER.search(title):
                 item_name = extract_walmart_item(title)
-                items = split_items(item_name)
+                notes = (task.get("notes") or "").strip()
+                if notes:
+                    if item_name.strip(" .:-,").lower() in WALMART_BARE_LEFTOVERS:
+                        item_name = ""
+                    item_text = f"{item_name}\n{notes}" if item_name else notes
+                else:
+                    item_text = item_name
+                items = split_items(item_text)
                 logger.info(f"Task matches Walmart trigger. Routing {items} to Walmart cart.")
                 add_to_cart(items)
                 for item in items:
@@ -538,6 +583,7 @@ def sync(tasklist: str = TASKLIST) -> None:
                 logger.info("Routing task to Todoist.")
                 send_to_todoist(title, task.get("due"), task.get("notes"), todoist_cache)
 
+            mark_task_title_done(tasklist, tid, title)
             seen.add(tid)
             save_seen(seen)
             synced += 1
