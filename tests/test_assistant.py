@@ -242,6 +242,40 @@ class TestAssistant(unittest.TestCase):
         self.assertEqual(mock_run.call_count, assistant.WALMART_MAX_ATTEMPTS)
 
     @patch("subprocess.run")
+    @patch("assistant.time.time")
+    def test_add_to_cart_retries_when_wall_clock_far_exceeds_timeout(self, mock_time, mock_run):
+        # Simulates the machine sleeping mid-run: subprocess.run returns a clean
+        # success (no TimeoutExpired, matching X/Y count), but real wall-clock time
+        # elapsed is way beyond the timeout budget, so the result must be distrusted
+        # and retried. Second attempt has normal elapsed time and succeeds.
+        mock_time.side_effect = [0, 20000, 20000, 20005]
+        mock_run.return_value = MagicMock(returncode=0, stdout="1/1 items added to cart.\n", stderr="")
+        assistant.add_to_cart(["milk"])
+        self.assertEqual(mock_run.call_count, 2)
+
+    @patch("subprocess.run")
+    @patch("assistant.time.time")
+    def test_add_to_cart_gives_up_if_wall_clock_exceeded_every_attempt(self, mock_time, mock_run):
+        mock_time.side_effect = [0, 20000] * assistant.WALMART_MAX_ATTEMPTS
+        mock_run.return_value = MagicMock(returncode=0, stdout="1/1 items added to cart.\n", stderr="")
+        with self.assertRaises(RuntimeError):
+            assistant.add_to_cart(["milk"])
+        self.assertEqual(mock_run.call_count, assistant.WALMART_MAX_ATTEMPTS)
+
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.add_to_cart")
+    def test_sync_does_not_mark_task_seen_when_walmart_action_fails(self, mock_add, mock_fetch, mock_fetch_td):
+        mock_fetch.return_value = [{"id": "task_fail", "title": "Buy walmart milk"}]
+        mock_fetch_td.return_value = {}
+        mock_add.side_effect = RuntimeError("Failed to add ['milk'] to Walmart cart after 3 attempts.")
+
+        with self.assertRaises(RuntimeError):
+            assistant.sync()
+
+        self.assertNotIn("task_fail", assistant.load_seen())
+
+    @patch("subprocess.run")
     def test_fetch_todoist_tasks_success(self, mock_run):
         mock_result = MagicMock()
         mock_result.stdout = json.dumps([

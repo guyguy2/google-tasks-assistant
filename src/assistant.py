@@ -5,6 +5,7 @@ import logging
 import re
 import subprocess
 import sys
+import time
 from datetime import date
 from pathlib import Path
 
@@ -14,6 +15,12 @@ STATE_FILE = Path(__file__).parent.parent / "state.json"
 TASKLIST = "@default"  # "My Tasks" list ID
 WALMART_SCRIPT = "~/dev/automation/claude-chrome-walmart/walmart_cart.applescript"
 WALMART_TIMEOUT_SECONDS = 120
+# subprocess's `timeout` uses a monotonic clock, which pauses across macOS sleep -
+# so a run spanning a system sleep can return a "clean" result after several real
+# hours without ever raising TimeoutExpired. Compare wall-clock time (time.time(),
+# which keeps advancing through sleep) against this budget to catch and discard
+# results from a run that most likely straddled a sleep.
+WALMART_WALL_CLOCK_BUFFER_SECONDS = 60
 WALMART_MAX_ATTEMPTS = 3
 WALMART_RESULT_PATTERN = re.compile(r"(\d+)/(\d+) items added to cart")
 WALMART_TRIGGER = re.compile(
@@ -438,6 +445,7 @@ def add_to_cart(items: list[str]) -> None:
             f"Executing AppleScript to add {items} to Walmart cart "
             f"(attempt {attempt}/{WALMART_MAX_ATTEMPTS}): {WALMART_SCRIPT}"
         )
+        start = time.time()
         try:
             result = subprocess.run(
                 ["osascript", WALMART_SCRIPT] + items,
@@ -449,6 +457,15 @@ def add_to_cart(items: list[str]) -> None:
             logger.warning(
                 f"Walmart cart AppleScript timed out after {WALMART_TIMEOUT_SECONDS}s "
                 f"(attempt {attempt}/{WALMART_MAX_ATTEMPTS})."
+            )
+            continue
+
+        elapsed = time.time() - start
+        if elapsed > WALMART_TIMEOUT_SECONDS + WALMART_WALL_CLOCK_BUFFER_SECONDS:
+            logger.warning(
+                f"Walmart cart AppleScript took {elapsed:.0f}s of wall-clock time, far "
+                f"beyond its {WALMART_TIMEOUT_SECONDS}s budget (likely system sleep mid-run); "
+                f"discarding result and retrying (attempt {attempt}/{WALMART_MAX_ATTEMPTS})."
             )
             continue
 
