@@ -13,4 +13,7 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 cd "$SCRIPT_DIR"
 
+# Ensure CLI tools in Homebrew, local bin, etc. are on the PATH when run from launchd/cron.
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+
 exec uv run python src/assistant.py "$@"

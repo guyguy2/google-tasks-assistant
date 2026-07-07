@@ -17,7 +17,10 @@ A minimal personal assistant that polls **Google Tasks** (added from an Android 
 
 Discover tasklist IDs: `gws tasks tasklists list --format json`
 
-There are no tests, linters, or build step.
+Run tests:
+```sh
+uv run python -m unittest tests/test_assistant.py
+```
 
 ## Architecture
 
@@ -48,7 +51,7 @@ Key behaviors to preserve:
 
 - Pure stdlib by design — `pyproject.toml` has `dependencies = []`. Keep it that way unless a feature genuinely needs a package.
 - `prompt.md` mentions routing tasks to Todoist **or** Obsidian; the Obsidian path was cut and the project is intentionally Todoist-only.
-- Scheduling is not installed — runs are manual today. Ready-to-edit templates live in `scheduling/` (launchd `.plist.example`, `cron.example`); neither is loaded. See `TODO.md`.
+- Scheduling is installed and loaded — runs automatically every 20 minutes on business days and hours. Ready-to-edit templates live in `scheduling/`. See `TODO.md`.
 
 ## References
 

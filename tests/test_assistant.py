@@ -45,8 +45,9 @@ class TestAssistant(unittest.TestCase):
         self.mock_logger.info.assert_called_with("No existing state file found; starting with empty seen set.")
 
     def test_load_seen_existing_file(self):
-        # If the file exists, it should load the list and convert to set
-        data = {"seen": ["task1", "task2"]}
+        # If the file exists, it should load the dict and return keys as a set
+        today_str = date.today().isoformat()
+        data = {"seen": {"task1": today_str, "task2": today_str}}
         self.state_file_path.write_text(json.dumps(data))
         seen = assistant.load_seen()
         self.assertEqual(seen, {"task1", "task2"})
@@ -61,7 +62,49 @@ class TestAssistant(unittest.TestCase):
     def test_save_seen(self):
         assistant.save_seen({"task2", "task1"})
         data = json.loads(self.state_file_path.read_text())
-        self.assertEqual(data, {"seen": ["task1", "task2"]})
+        today_str = date.today().isoformat()
+        self.assertEqual(data, {"seen": {"task1": today_str, "task2": today_str}})
+
+    def test_load_seen_list_migration(self):
+        # If the file contains a list, it should migrate it to a dict and save it
+        data = {"seen": ["task1", "task2"]}
+        self.state_file_path.write_text(json.dumps(data))
+        seen = assistant.load_seen()
+        self.assertEqual(seen, {"task1", "task2"})
+        
+        # Verify it was migrated in state.json
+        saved_data = json.loads(self.state_file_path.read_text())
+        today_str = date.today().isoformat()
+        self.assertEqual(saved_data, {"seen": {"task1": today_str, "task2": today_str}})
+
+    def test_load_seen_pruning(self):
+        # Items older than 30 days should be pruned, newer items should be kept
+        from datetime import timedelta
+        today = date.today()
+        old_date = (today - timedelta(days=31)).isoformat()
+        new_date = (today - timedelta(days=15)).isoformat()
+        
+        data = {
+            "seen": {
+                "old_task": old_date,
+                "new_task": new_date,
+                "today_task": today.isoformat()
+            }
+        }
+        self.state_file_path.write_text(json.dumps(data))
+        seen = assistant.load_seen()
+        
+        # Only new tasks should be in the returned set
+        self.assertEqual(seen, {"new_task", "today_task"})
+        
+        # Verify it was written back to the file with only the non-pruned tasks
+        saved_data = json.loads(self.state_file_path.read_text())
+        self.assertEqual(saved_data, {
+            "seen": {
+                "new_task": new_date,
+                "today_task": today.isoformat()
+            }
+        })
 
     def test_get_error_reason(self):
         # Create a mock CompletedProcess/CalledProcessError
@@ -163,9 +206,40 @@ class TestAssistant(unittest.TestCase):
         self.assertIn("Old notes\n\nNew notes", updated_args)
 
     @patch("subprocess.run")
-    def test_add_to_cart(self, mock_run):
-        assistant.add_to_cart("apples")
-        mock_run.assert_called_once_with(["osascript", assistant.WALMART_SCRIPT, "apples"], check=True)
+    def test_add_to_cart_success_first_try(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout="2/2 items added to cart.\n", stderr="")
+        assistant.add_to_cart(["apples", "bananas"])
+        mock_run.assert_called_once_with(
+            ["osascript", assistant.WALMART_SCRIPT, "apples", "bananas"],
+            capture_output=True,
+            text=True,
+            timeout=assistant.WALMART_TIMEOUT_SECONDS,
+        )
+
+    @patch("subprocess.run")
+    def test_add_to_cart_retries_after_timeout_then_succeeds(self, mock_run):
+        import subprocess
+        mock_run.side_effect = [
+            subprocess.TimeoutExpired(cmd="osascript", timeout=assistant.WALMART_TIMEOUT_SECONDS),
+            MagicMock(returncode=0, stdout="1/1 items added to cart.\n", stderr=""),
+        ]
+        assistant.add_to_cart(["milk"])
+        self.assertEqual(mock_run.call_count, 2)
+
+    @patch("subprocess.run")
+    def test_add_to_cart_retries_on_partial_failure_then_gives_up(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout="0/3 items added to cart.\n", stderr="")
+        with self.assertRaises(RuntimeError):
+            assistant.add_to_cart(["a", "b", "c"])
+        self.assertEqual(mock_run.call_count, assistant.WALMART_MAX_ATTEMPTS)
+
+    @patch("subprocess.run")
+    def test_add_to_cart_gives_up_after_repeated_timeouts(self, mock_run):
+        import subprocess
+        mock_run.side_effect = subprocess.TimeoutExpired(cmd="osascript", timeout=assistant.WALMART_TIMEOUT_SECONDS)
+        with self.assertRaises(RuntimeError):
+            assistant.add_to_cart(["milk"])
+        self.assertEqual(mock_run.call_count, assistant.WALMART_MAX_ATTEMPTS)
 
     @patch("subprocess.run")
     def test_fetch_todoist_tasks_success(self, mock_run):
@@ -186,10 +260,11 @@ class TestAssistant(unittest.TestCase):
     @patch("assistant.send_to_todoist")
     @patch("assistant.add_to_cart")
     def test_sync_flow(self, mock_add, mock_send, mock_fetch, mock_fetch_td):
-        # Set up 3 tasks: one already seen, one Walmart, one Todoist
+        # Set up 4 tasks: one already seen, two Walmart, one Todoist
         mock_fetch.return_value = [
             {"id": "task_seen", "title": "Already done task"},
             {"id": "task_walmart", "title": "Buy walmart milk"},
+            {"id": "task_walmart_list", "title": "add milk and bread to the cart"},
             {"id": "task_todoist", "title": "Call Bob", "due": "2026-07-04T00:00:00Z", "notes": "Urgent"}
         ]
 
@@ -202,15 +277,54 @@ class TestAssistant(unittest.TestCase):
         # Run sync
         assistant.sync()
 
-        # Verify Walmart routing (with space normalization)
-        mock_add.assert_called_once_with("Buy milk")
+        # Verify Walmart routing calls
+        self.assertEqual(mock_add.call_count, 2)
+        mock_add.assert_any_call(["milk"])
+        mock_add.assert_any_call(["milk", "bread"])
 
         # Verify Todoist routing (and passing of pre-fetched cache)
         mock_send.assert_called_once_with("Call Bob", "2026-07-04T00:00:00Z", "Urgent", {})
 
         # Verify state is updated with newly processed tasks
         seen = assistant.load_seen()
-        self.assertEqual(seen, {"task_seen", "task_walmart", "task_todoist"})
+        self.assertEqual(seen, {"task_seen", "task_walmart", "task_walmart_list", "task_todoist"})
+
+    def test_extract_walmart_item(self):
+        cases = [
+            ("Add pretzels to Walmart cart", "pretzels"),
+            ("Add pretzels to cart", "pretzels"),
+            ("Buy pretzels on Walmart", "pretzels"),
+            ("Buy pretzels at Walmart", "pretzels"),
+            ("Walmart: pretzels", "pretzels"),
+            ("walmart - organic pretzels", "organic pretzels"),
+            ("pretzels Walmart", "pretzels"),
+            ("pretzels on walmart", "pretzels"),
+            ("pretzels from walmart", "pretzels"),
+            ("Add chocolate chip cookies to Walmart cart", "chocolate chip cookies"),
+            ("Buy walmart milk", "milk"),
+            ("walmart milk", "milk"),
+            ("add to cart: pretzels", "pretzels"),
+            ("Walmart", "Walmart"),
+        ]
+        for title, expected in cases:
+            with self.subTest(title=title):
+                self.assertEqual(assistant.extract_walmart_item(title), expected)
+
+    def test_split_items(self):
+        cases = [
+            ("pretzels, apples, and bananas", ["pretzels", "apples", "bananas"]),
+            ("pretzels & bananas", ["pretzels", "bananas"]),
+            ("mac and cheese, milk, and bread", ["mac and cheese", "milk", "bread"]),
+            ("mac and cheese", ["mac and cheese"]),
+            ("cookies & cream", ["cookies & cream"]),
+            ("peanut butter and jelly", ["peanut butter and jelly"]),
+            ("pretzels; bananas; chocolate", ["pretzels", "bananas", "chocolate"]),
+            ("milk and bread", ["milk", "bread"]),
+            ("bread", ["bread"]),
+        ]
+        for query, expected in cases:
+            with self.subTest(query=query):
+                self.assertEqual(assistant.split_items(query), expected)
 
 
 if __name__ == "__main__":

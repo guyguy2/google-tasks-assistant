@@ -31,4 +31,4 @@ Plan reference: `specs/google-tasks-personal-assistant.html`.
 
 Future enhancements
 - [ ] **OS-level notifications**: Trigger native macOS notifications for successful syncs, Walmart cart additions, and auth failures.
-- [ ] **`state.json` pruning**: Automatically prune old seen Google Task IDs (e.g., older than 30 days) to keep the file compact.
+- [x] **`state.json` pruning**: Automatically prune old seen Google Task IDs (e.g., older than 30 days) to keep the file compact.

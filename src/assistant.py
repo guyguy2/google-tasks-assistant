@@ -13,7 +13,13 @@ logger = logging.getLogger("assistant")
 STATE_FILE = Path(__file__).parent.parent / "state.json"
 TASKLIST = "@default"  # "My Tasks" list ID
 WALMART_SCRIPT = "~/dev/automation/claude-chrome-walmart/walmart_cart.applescript"
-WALMART_TRIGGER = re.compile(r"walmart|add to cart", re.IGNORECASE)
+WALMART_TIMEOUT_SECONDS = 120
+WALMART_MAX_ATTEMPTS = 3
+WALMART_RESULT_PATTERN = re.compile(r"(\d+)/(\d+) items added to cart")
+WALMART_TRIGGER = re.compile(
+    r"walmart|add\s+.*\s+to\s+(?:the\s+)?(?:walmart\s+)?cart|add\s+to\s+(?:the\s+)?(?:walmart\s+)?cart",
+    re.IGNORECASE
+)
 
 
 def setup_logging() -> None:
@@ -37,9 +43,37 @@ def setup_logging() -> None:
 def load_seen() -> set:
     if STATE_FILE.exists():
         try:
-            seen = set(json.loads(STATE_FILE.read_text()).get("seen", []))
-            logger.info(f"Loaded {len(seen)} seen task ID(s) from {STATE_FILE.name}")
-            return seen
+            data = json.loads(STATE_FILE.read_text())
+            raw_seen = data.get("seen", {})
+            
+            # Backward compatibility: support list format
+            if isinstance(raw_seen, list):
+                today_str = date.today().isoformat()
+                raw_seen = {tid: today_str for tid in raw_seen}
+            
+            # Prune entries older than 30 days
+            today = date.today()
+            pruned_seen = {}
+            seen_set = set()
+            
+            for tid, date_str in raw_seen.items():
+                try:
+                    added_date = date.fromisoformat(date_str)
+                    if (today - added_date).days <= 30:
+                        pruned_seen[tid] = date_str
+                        seen_set.add(tid)
+                except (ValueError, TypeError):
+                    # If date format is invalid, keep it (defaulting to today's date)
+                    pruned_seen[tid] = today.isoformat()
+                    seen_set.add(tid)
+            
+            # If any tasks were pruned, or we migrated from a list format, save it
+            if len(pruned_seen) < len(raw_seen) or isinstance(data.get("seen"), list):
+                STATE_FILE.write_text(json.dumps({"seen": pruned_seen}, indent=2))
+                logger.info(f"Pruned/Migrated seen tasks in {STATE_FILE.name}")
+                
+            logger.info(f"Loaded {len(seen_set)} seen task ID(s) from {STATE_FILE.name}")
+            return seen_set
         except Exception as e:
             logger.error(f"Failed to parse seen tasks from state file: {e}")
             return set()
@@ -49,7 +83,28 @@ def load_seen() -> set:
 
 def save_seen(seen: set) -> None:
     try:
-        STATE_FILE.write_text(json.dumps({"seen": sorted(seen)}, indent=2))
+        # Load existing dict to preserve original add dates
+        existing_seen = {}
+        if STATE_FILE.exists():
+            try:
+                data = json.loads(STATE_FILE.read_text())
+                raw = data.get("seen", {})
+                if isinstance(raw, dict):
+                    existing_seen = raw
+                elif isinstance(raw, list):
+                    today_str = date.today().isoformat()
+                    existing_seen = {tid: today_str for tid in raw}
+            except Exception:
+                pass
+
+        today_str = date.today().isoformat()
+        new_seen = {}
+        for tid in seen:
+            new_seen[tid] = existing_seen.get(tid, today_str)
+
+        # Sort keys to keep state.json deterministic and readable
+        sorted_seen = {k: new_seen[k] for k in sorted(new_seen.keys())}
+        STATE_FILE.write_text(json.dumps({"seen": sorted_seen}, indent=2))
         logger.info(f"Saved {len(seen)} seen task ID(s) to {STATE_FILE.name}")
     except Exception as e:
         logger.error(f"Failed to write state file {STATE_FILE.name}: {e}")
@@ -289,15 +344,138 @@ def send_to_todoist(title: str, due: str | None, notes: str | None = None, todoi
             logger.error(f"Failed to create Todoist task: {err_msg}")
             raise
 
+def extract_walmart_item(title: str) -> str:
+    """Extracts the clean item name from a Walmart task title."""
+    # 1. Normalize spacing
+    item = re.sub(r"\s+", " ", title).strip()
 
-def add_to_cart(item: str) -> None:
-    logger.info(f"Executing AppleScript to add '{item}' to Walmart cart using AppleScript path: {WALMART_SCRIPT}")
-    try:
-        subprocess.run(["osascript", WALMART_SCRIPT, item], check=True)
-        logger.info(f"Successfully added '{item}' to Walmart cart.")
-    except subprocess.CalledProcessError as e:
-        logger.error(f"AppleScript execution failed with code {e.returncode}.")
-        raise
+    # 2. Match "add <something> to ... cart" or similar structures
+    match = re.search(r"^add\s+(.+?)\s+to\s+(?:the\s+)?(?:walmart\s+)?cart$", item, re.IGNORECASE)
+    if match:
+        return match.group(1).strip()
+
+    # 3. Match "buy <something> on/at/from walmart"
+    match = re.search(r"^buy\s+(.+?)\s+(?:on|at|from)\s+walmart$", item, re.IGNORECASE)
+    if match:
+        return match.group(1).strip()
+
+    # 4. Match "walmart: <something>" or "walmart - <something>"
+    match = re.search(r"^walmart\s*[:\-]\s*(.+)$", item, re.IGNORECASE)
+    if match:
+        return match.group(1).strip()
+
+    # 5. Match "<something> on/at/from walmart" or "<something> walmart"
+    match = re.search(r"^(.+?)\s+(?:on|at|from)?\s*walmart$", item, re.IGNORECASE)
+    if match:
+        return match.group(1).strip()
+
+    # 6. Fallback: replace "add to cart" and "walmart" (case-insensitive)
+    item = re.sub(r"\badd to cart\b", "", item, flags=re.IGNORECASE)
+    item = re.sub(r"\bwalmart\b", "", item, flags=re.IGNORECASE)
+
+    # Clean up prefix "add" or "buy" if left over
+    item = re.sub(r"^(?:add|buy)\s+", "", item, flags=re.IGNORECASE)
+
+    # Clean up trailing/leading prepositions and extra spaces/punctuation
+    item = item.strip(" :-.,")
+    while True:
+        prev = item
+        item = re.sub(r"^(?:to|the|on|at|from|for|in|cart)\s+", "", item, flags=re.IGNORECASE)
+        item = re.sub(r"\s+(?:to|the|on|at|from|for|in|cart)$", "", item, flags=re.IGNORECASE)
+        item = item.strip(" :-.,")
+        if item == prev:
+            break
+
+    # If we somehow stripped everything, fall back to normalized original title
+    return item or re.sub(r"\s+", " ", title).strip()
+
+def split_items(item_str: str) -> list[str]:
+    """Splits a query string containing multiple items by commas or conjunctions."""
+    if ";" in item_str:
+        parts = item_str.split(";")
+    elif "," in item_str:
+        parts = item_str.split(",")
+    else:
+        lower_str = item_str.lower().strip()
+        non_split_phrases = {
+            "mac and cheese",
+            "cookies and cream",
+            "peanut butter and jelly",
+            "pb and j",
+            "salt and vinegar",
+            "sweet and sour",
+            "strawberries and cream",
+            "peaches and cream",
+            "peaches & cream",
+            "mac & cheese",
+            "cookies & cream",
+            "salt & vinegar",
+            "sweet & sour"
+        }
+        if lower_str in non_split_phrases:
+            return [item_str.strip()]
+            
+        match = re.search(r"\s+(?:and|&)\s+", item_str, re.IGNORECASE)
+        if match:
+            parts = re.split(r"\s+(?:and|&)\s+", item_str, flags=re.IGNORECASE)
+        else:
+            parts = [item_str]
+
+    items = []
+    for part in parts:
+        clean_part = part.strip()
+        clean_part = re.sub(r"^(?:and|or|&)\s+", "", clean_part, flags=re.IGNORECASE)
+        clean_part = clean_part.strip(" :-.,")
+        if clean_part:
+            items.append(clean_part)
+            
+    return items
+
+
+def add_to_cart(items: list[str]) -> None:
+    for attempt in range(1, WALMART_MAX_ATTEMPTS + 1):
+        logger.info(
+            f"Executing AppleScript to add {items} to Walmart cart "
+            f"(attempt {attempt}/{WALMART_MAX_ATTEMPTS}): {WALMART_SCRIPT}"
+        )
+        try:
+            result = subprocess.run(
+                ["osascript", WALMART_SCRIPT] + items,
+                capture_output=True,
+                text=True,
+                timeout=WALMART_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            logger.warning(
+                f"Walmart cart AppleScript timed out after {WALMART_TIMEOUT_SECONDS}s "
+                f"(attempt {attempt}/{WALMART_MAX_ATTEMPTS})."
+            )
+            continue
+
+        if result.stdout:
+            print(result.stdout, end="")
+        if result.stderr:
+            print(result.stderr, end="", file=sys.stderr)
+
+        if result.returncode != 0:
+            logger.warning(
+                f"Walmart cart AppleScript exited with code {result.returncode} "
+                f"(attempt {attempt}/{WALMART_MAX_ATTEMPTS})."
+            )
+            continue
+
+        match = WALMART_RESULT_PATTERN.search(result.stdout or "")
+        if match and match.group(1) != match.group(2):
+            logger.warning(
+                f"Walmart cart partial failure: {match.group(0)} "
+                f"(attempt {attempt}/{WALMART_MAX_ATTEMPTS})."
+            )
+            continue
+
+        logger.info(f"Successfully added {items} to Walmart cart.")
+        return
+
+    raise RuntimeError(f"Failed to add {items} to Walmart cart after {WALMART_MAX_ATTEMPTS} attempts.")
 
 
 def sync(tasklist: str = TASKLIST) -> None:
@@ -333,12 +511,12 @@ def sync(tasklist: str = TASKLIST) -> None:
 
             logger.info(f"Processing new task: '{title}' (ID: {tid})")
             if WALMART_TRIGGER.search(title):
-                item = WALMART_TRIGGER.sub("", title).strip(" :-,").strip()
-                item = re.sub(r"\s+", " ", item)
-                item_name = item or title
-                logger.info(f"Task matches Walmart trigger. Routing '{item_name}' to Walmart cart.")
-                add_to_cart(item_name)
-                print(f"  [walmart] {item_name}")
+                item_name = extract_walmart_item(title)
+                items = split_items(item_name)
+                logger.info(f"Task matches Walmart trigger. Routing {items} to Walmart cart.")
+                add_to_cart(items)
+                for item in items:
+                    print(f"  [walmart] {item}")
             else:
                 logger.info("Routing task to Todoist.")
                 send_to_todoist(title, task.get("due"), task.get("notes"), todoist_cache)
