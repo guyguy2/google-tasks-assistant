@@ -119,6 +119,24 @@ class TestAssistant(unittest.TestCase):
         self.assertEqual(assistant._get_error_reason(e2), None)
         self.assertEqual(assistant._parse_error_message(e2), "Plain text error")
 
+    def test_error_payload_edge_cases(self):
+        import subprocess
+
+        # JSON wrapped in CLI noise: the outermost braces are what get parsed
+        noisy = subprocess.CalledProcessError(
+            1, "cmd", output='Request failed:\n{"error": {"reason": "authError"}}\nbye', stderr="")
+        self.assertEqual(assistant._error_payload(noisy), {"reason": "authError"})
+
+        # Malformed JSON must not raise, and the message falls back to the raw text
+        broken = subprocess.CalledProcessError(1, "cmd", output="", stderr='{"error": {oops}')
+        self.assertEqual(assistant._error_payload(broken), {})
+        self.assertEqual(assistant._parse_error_message(broken), '{"error": {oops}')
+
+        # Valid JSON with no "error" key
+        no_error = subprocess.CalledProcessError(1, "cmd", output='{"items": []}', stderr="")
+        self.assertEqual(assistant._error_payload(no_error), {})
+        self.assertIsNone(assistant._get_error_reason(no_error))
+
     @patch("subprocess.run")
     def test_fetch_tasks_success(self, mock_run):
         mock_result = MagicMock()
@@ -152,33 +170,21 @@ class TestAssistant(unittest.TestCase):
         self.mock_logger.error.assert_called_with("Authentication required, but running in a non-interactive shell (no TTY). Cannot prompt for login.")
 
     @patch("subprocess.run")
-    def test_find_todoist_task_found(self, mock_run):
-        mock_result = MagicMock()
-        mock_result.stdout = json.dumps([
-            {"id": "td1", "content": "Buy bread"},
-            {"id": "td2", "content": "Clean room"}
-        ])
-        mock_run.return_value = mock_result
-
-        task = assistant.find_todoist_task("Buy bread")
-        self.assertIsNotNone(task)
-        self.assertEqual(task["id"], "td1")
+    def test_send_to_todoist_no_cache_creates(self, mock_run):
+        # A None cache means "no existing task known" - it must not fall back to a
+        # per-task `td task list` lookup
+        assistant.send_to_todoist("New Task", due=None, notes=None)
+        self.assertEqual(mock_run.call_args[0][0][:3], ["td", "task", "add"])
+        self.assertEqual(mock_run.call_count, 1)
 
     @patch("subprocess.run")
-    def test_find_todoist_task_not_found(self, mock_run):
-        mock_result = MagicMock()
-        mock_result.stdout = json.dumps([
-            {"id": "td1", "content": "Buy bread"}
-        ])
-        mock_run.return_value = mock_result
+    def test_send_to_todoist_cache_miss_creates(self, mock_run):
+        assistant.send_to_todoist("New Task", due=None, notes=None,
+                                  todoist_cache={"other task": {"id": "td9"}})
+        self.assertEqual(mock_run.call_args[0][0][:3], ["td", "task", "add"])
 
-        task = assistant.find_todoist_task("Go running")
-        self.assertIsNone(task)
-
-    @patch("assistant.find_todoist_task")
     @patch("subprocess.run")
-    def test_send_to_todoist_create(self, mock_run, mock_find):
-        mock_find.return_value = None
+    def test_send_to_todoist_create(self, mock_run):
         assistant.send_to_todoist("New Task", due=None, notes="Some notes")
 
         # Verify subprocess was called to add task
@@ -188,16 +194,15 @@ class TestAssistant(unittest.TestCase):
         self.assertIn("--description", added_args)
         self.assertIn("Some notes", added_args)
 
-    @patch("assistant.find_todoist_task")
     @patch("subprocess.run")
-    def test_send_to_todoist_update_notes(self, mock_run, mock_find):
-        mock_find.return_value = {
+    def test_send_to_todoist_update_notes(self, mock_run):
+        cache = {"existing task": {
             "id": "td123",
             "content": "Existing Task",
             "description": "Old notes",
             "due": {"date": "2026-07-03"}
-        }
-        assistant.send_to_todoist("Existing Task", due=None, notes="New notes")
+        }}
+        assistant.send_to_todoist("Existing Task", due=None, notes="New notes", todoist_cache=cache)
 
         # Verify subprocess was called to update task description
         updated_args = mock_run.call_args[0][0]

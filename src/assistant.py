@@ -234,36 +234,32 @@ def _gws_tasks_list(params: dict) -> subprocess.CompletedProcess:
     )
 
 
-def _get_error_reason(e: subprocess.CalledProcessError) -> str | None:
+def _error_payload(e: subprocess.CalledProcessError) -> dict:
+    """The `error` object from the first of stdout/stderr that carries a JSON blob.
+
+    CLIs wrap their JSON in human-readable noise, so this takes the outermost
+    braces rather than parsing the whole stream. First parseable chunk wins; in
+    practice a failing `gws`/`td` call writes its error to one stream only.
+    """
     for text in (e.stdout, e.stderr):
         if not text:
             continue
+        start, end = text.find("{"), text.rfind("}")
+        if start == -1 or start >= end:
+            continue
         try:
-            start = text.find("{")
-            end = text.rfind("}")
-            if start != -1 and end != -1 and start < end:
-                output = json.loads(text[start:end+1])
-                return output.get("error", {}).get("reason")
+            return json.loads(text[start:end + 1]).get("error") or {}
         except Exception:
-            pass
-    return None
+            continue
+    return {}
+
+
+def _get_error_reason(e: subprocess.CalledProcessError) -> str | None:
+    return _error_payload(e).get("reason")
 
 
 def _parse_error_message(e: subprocess.CalledProcessError) -> str:
-    for text in (e.stdout, e.stderr):
-        if not text:
-            continue
-        try:
-            start = text.find("{")
-            end = text.rfind("}")
-            if start != -1 and end != -1 and start < end:
-                output = json.loads(text[start:end+1])
-                msg = output.get("error", {}).get("message")
-                if msg:
-                    return msg
-        except Exception:
-            pass
-    return (e.stderr or e.stdout or str(e)).strip()
+    return _error_payload(e).get("message") or (e.stderr or e.stdout or str(e)).strip()
 
 
 def fetch_tasks(tasklist: str = TASKLIST) -> list[dict]:
@@ -353,41 +349,13 @@ def fetch_todoist_tasks() -> dict[str, dict]:
         return {}
 
 
-def find_todoist_task(title: str) -> dict | None:
-    logger.info(f"Searching Todoist for task with title: '{title}'")
-    try:
-        result = subprocess.run(
-            ["td", "task", "list", "--json"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        data = json.loads(result.stdout)
-        if isinstance(data, dict):
-            tasks = data.get("results", []) or data.get("items", []) or []
-        else:
-            tasks = data if isinstance(data, list) else []
-
-        target_title = title.strip().lower()
-        for task in tasks:
-            content = task.get("content", "") or ""
-            if content.strip().lower() == target_title:
-                logger.info(f"Found matching task in Todoist. ID: {task.get('id')}")
-                return task
-        logger.info("No matching task found in Todoist.")
-    except Exception as e:
-        logger.warning(f"Failed to search Todoist tasks: {e}")
-        print(f"Warning: Failed to search Todoist tasks: {e}")
-    return None
-
-
 def send_to_todoist(title: str, due: str | None, notes: str | None = None, todoist_cache: dict | None = None) -> None:
     due_date = due[:10] if due else date.today().isoformat()
-    
-    if todoist_cache is not None:
-        existing_task = todoist_cache.get(title.strip().lower())
-    else:
-        existing_task = find_todoist_task(title)
+
+    # sync() always passes the batch's pre-fetched cache; a None cache (direct call)
+    # just means "no existing task known", not "go look one up" - a per-task lookup
+    # would be one `td task list` CLI call per item.
+    existing_task = (todoist_cache or {}).get(title.strip().lower())
 
     if existing_task:
         task_id = existing_task.get("id")
