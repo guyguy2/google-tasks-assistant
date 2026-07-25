@@ -408,6 +408,50 @@ class TestAssistant(unittest.TestCase):
             with self.subTest(title=title):
                 self.assertEqual(assistant.extract_walmart_item(title), expected)
 
+    def test_classify_route(self):
+        cases = [
+            # Walmart: leading, buying verb + walmart, trailing at/on/from, cart phrasing.
+            ("Walmart: pretzels", "walmart"),
+            ("Walmart", "walmart"),
+            ("Walmart.", "walmart"),
+            ("Walmart Cart", "walmart"),
+            ("Walmart Cart. Activia, gogurt", "walmart"),
+            ("Buy walmart milk", "walmart"),
+            ("Buy pretzels at Walmart", "walmart"),
+            ("pretzels on walmart", "walmart"),
+            ("Add pretzels to Walmart cart", "walmart"),
+            ("add milk and bread to the cart", "walmart"),
+            ("add to cart: pretzels", "walmart"),
+            # Walmart false positives that used to route to Chrome.
+            ("Read Walmart earnings report", "todoist"),
+            ("Call Walmart", "todoist"),
+            ("Compare Walmart and Target prices", "todoist"),
+            ("pretzels Walmart", "todoist"),  # bare trailing form dropped with the on/at/from rule
+            # Obsidian: leading trigger, or an explicit vault/notes mention.
+            ("Obsidian: what did I write about X?", "obsidian"),
+            ("Ask Obsidian: summarize this week", "obsidian"),
+            ("Obsidian Vault", "obsidian"),
+            ("what's in my obsidian vault about taxes", "obsidian"),
+            # Obsidian false positives - these used to bill a claude -p call.
+            ("buy obsidian polish stone", "todoist"),
+            ("what's the deal with obsidian sync conflicts", "todoist"),
+            # Help, and the escape hatch.
+            ("help", "help"),
+            ("Todoist: read Walmart earnings report", "todoist"),
+            ("Todoist: ask obsidian about X", "todoist"),
+            ("Call Bob", "todoist"),
+        ]
+        for title, expected in cases:
+            with self.subTest(title=title):
+                self.assertEqual(assistant.classify_route(title), expected)
+
+    def test_strip_todoist_prefix(self):
+        self.assertEqual(assistant.strip_todoist_prefix("Todoist: buy milk at walmart"), "buy milk at walmart")
+        self.assertEqual(assistant.strip_todoist_prefix("todoist - call Bob"), "call Bob")
+        self.assertEqual(assistant.strip_todoist_prefix("Call Bob"), "Call Bob")
+        # No separator: not an escape prefix, so the title is left alone
+        self.assertEqual(assistant.strip_todoist_prefix("Todoist backlog grooming"), "Todoist backlog grooming")
+
     def test_split_items(self):
         cases = [
             ("pretzels, apples, and bananas", ["pretzels", "apples", "bananas"]),
@@ -436,7 +480,9 @@ class TestAssistant(unittest.TestCase):
             ("Obsidian", ""),
             ("Obsidian?", ""),
             ("Obsidian Vault", "Vault"),
-            ("what's the deal with obsidian sync conflicts", "what's the deal with sync conflicts"),
+            # Only a *leading* trigger is stripped: a question that legitimately mentions
+            # the vault must survive intact (it reaches here via the vault/notes rule).
+            ("what's in my obsidian vault about taxes", "what's in my obsidian vault about taxes"),
         ]
         for title, expected in cases:
             with self.subTest(title=title):
@@ -820,6 +866,101 @@ class TestAssistant(unittest.TestCase):
         self.assertEqual(len(commands), 1)
         self.assertEqual(commands[0][:3], ["td", "task", "add"])
         self.assertEqual(assistant.load_seen(), {"task_a", "task_b"})
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.send_to_todoist")
+    @patch("assistant.ask_obsidian")
+    @patch("assistant.add_to_cart")
+    def test_sync_todoist_escape_prefix_beats_other_triggers(
+        self, mock_add, mock_ask, mock_send, mock_fetch, mock_fetch_td, mock_mark_done
+    ):
+        # "Todoist: " forces the Todoist route even though both other triggers match,
+        # and the prefix is stripped from the created task (but not the Google Task title).
+        mock_fetch.return_value = [
+            {"id": "task_escape", "title": "Todoist: buy milk at walmart", "due": "2026-07-04T00:00:00Z"},
+            {"id": "task_escape2", "title": "Todoist: ask obsidian about taxes"},
+        ]
+        mock_fetch_td.return_value = {}
+
+        assistant.sync()
+
+        mock_add.assert_not_called()
+        mock_ask.assert_not_called()
+        titles = [call[0][0] for call in mock_send.call_args_list]
+        self.assertEqual(titles, ["buy milk at walmart", "ask obsidian about taxes"])
+        # The Google Task keeps its original title when renamed to DONE
+        mock_mark_done.assert_any_call(assistant.TASKLIST, "task_escape", "Todoist: buy milk at walmart")
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.add_to_cart")
+    def test_sync_does_not_prefetch_todoist_when_only_walmart_tasks_present(
+        self, mock_add, mock_fetch, mock_fetch_td, mock_mark_done
+    ):
+        mock_fetch.return_value = [
+            {"id": "task_walmart", "title": "Walmart: milk"},
+        ]
+
+        assistant.sync()
+
+        mock_fetch_td.assert_not_called()
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.send_to_todoist")
+    def test_sync_prefetches_todoist_for_escaped_task(self, mock_send, mock_fetch, mock_fetch_td, mock_mark_done):
+        # The prefetch filter and the loop share classify_route, so an escaped task
+        # (whose title also matches the Walmart trigger) must still get the cache.
+        mock_fetch.return_value = [
+            {"id": "task_escape", "title": "Todoist: buy milk at walmart"},
+        ]
+        mock_fetch_td.return_value = {}
+
+        assistant.sync()
+
+        mock_fetch_td.assert_called_once()
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.send_to_todoist")
+    @patch("assistant.ask_obsidian")
+    @patch("assistant.add_to_cart")
+    def test_sync_does_not_misroute_incidental_trigger_words(
+        self, mock_add, mock_ask, mock_send, mock_fetch, mock_fetch_td, mock_mark_done
+    ):
+        # Neither of these may reach Chrome or bill a claude -p call.
+        mock_fetch.return_value = [
+            {"id": "task_report", "title": "Read Walmart earnings report"},
+            {"id": "task_stone", "title": "buy obsidian polish stone"},
+        ]
+        mock_fetch_td.return_value = {}
+
+        assistant.sync()
+
+        mock_add.assert_not_called()
+        mock_ask.assert_not_called()
+        self.assertEqual(mock_send.call_count, 2)
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.ask_obsidian")
+    def test_sync_obsidian_vault_mention_keeps_full_question(self, mock_ask, mock_fetch, mock_fetch_td, mock_mark_done):
+        # Routed by the "obsidian vault" rule, not a leading trigger - the question must
+        # reach claude -p intact rather than having "obsidian" cut out of the middle.
+        mock_fetch.return_value = [
+            {"id": "task_vault", "title": "what's in my obsidian vault about taxes"},
+        ]
+        mock_ask.return_value = "answer"
+
+        assistant.sync()
+
+        mock_ask.assert_called_once_with("what's in my obsidian vault about taxes")
 
     @patch("assistant.mark_task_title_done")
     @patch("assistant.fetch_todoist_tasks")

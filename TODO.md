@@ -15,30 +15,31 @@ Plan reference: `specs/google-tasks-personal-assistant.html`.
 - Comprehensive mock-based unit tests implemented in `tests/test_assistant.py`.
 - Obsidian vault Q&A routing implemented: "obsidian"-titled tasks are answered via headless `claude -p` against the vault and the answer is appended to the task's notes.
 - Help routing implemented: a task titled exactly "help" / "what can I ask you" gets the static `HELP_TEXT` route guide appended to its notes.
+- Routing consolidated in `classify_route()` — one source of truth for the `sync()` loop and the Todoist-prefetch filter. Triggers are anchored (not bare substrings), with a `Todoist:` escape prefix for titles they can't disambiguate.
+- Per-task failure isolation: one bad task is logged, counted, and left unseen; the batch continues. `sync()` returns the failed count and `__main__` exits non-zero, which is the only failure signal launchd gets.
+- All `gws`/`td` subprocess calls bounded by `CLI_TIMEOUT_SECONDS`.
+- 67 unit tests, all passing (`uv run python -m unittest tests/test_assistant.py`).
 
 ## Open work
 
 Collated from a 3-agent review (Claude, Grok, AGY) of `src/assistant.py` + `tests/test_assistant.py`.
-Line numbers below are as of review commit `47f94f5` and are now **stale** — the Help-routing
-change added ~20 lines near the top of `assistant.py`, shifting everything after it. Re-verify
-by symbol name, not line number, before editing.
+Line numbers were re-verified against `src/assistant.py` after the P1/timeout and trigger-anchoring
+work; they drift with every change, so confirm by symbol name before editing.
 
 ### P2 — robustness
-
-- [ ] **Trigger false positives.** Substring match on `walmart`/`cart`/`obsidian` misroutes real tasks (e.g. "Read Walmart earnings report"; "buy obsidian polish stone" burns `$` on `claude -p`). Also `extract_obsidian_question()` strips "obsidian" mid-sentence (`assistant.py:456`): "deal with obsidian sync conflicts" -> "deal with sync conflicts". Fix: anchor trigger strip to leading phrase only; consider a force-Todoist escape keyword. (Claude, AGY) — note `HELP_TRIGGER` is already whole-title-anchored and not affected.
 
 - [ ] **No lock file / concurrent runs.** 20-min cron, but Walmart alone is 3x120s per task. A long run can overlap the next launchd invocation -> concurrent `state.json` writes race. Add a lockfile guard. Unguarded, untested. (Claude)
 
 ### P3 — quality / maintainability
 
-- [ ] **DRY: dead + duplicated Todoist code.** `find_todoist_task` (`assistant.py:286-311`) duplicates `fetch_todoist_tasks` (`:257-283`) and is now dead in the real flow (sync always passes the cache). `_get_error_reason` / `_parse_error_message` (`:168-197`) duplicate the same JSON-extract logic. Collapse. (Claude, AGY)
+- [ ] **DRY: dead + duplicated Todoist code.** `find_todoist_task` (`assistant.py:316`) duplicates `fetch_todoist_tasks` (`:286`) and is dead in the real flow (sync always passes the cache; the timeout work deliberately skipped it for this reason). `_get_error_reason` (`:197`) / `_parse_error_message` (`:212`) duplicate the same JSON-extract logic. Collapse. (Claude, AGY)
 
-- [ ] **`split_items` over-splits on "and".** "mac and cheese and ham" -> `["mac","cheese","ham"]`; the hardcoded `non_split_phrases` set (`assistant.py:475`) does not scale. (AGY)
+- [ ] **`split_items` over-splits on "and".** "mac and cheese and ham" -> `["mac","cheese","ham"]`; the hardcoded `non_split_phrases` set (`assistant.py:538`) does not scale. (AGY)
 
 - [ ] **Misc.**
-  - Hardcoded absolute paths, no validation: `WALMART_SCRIPT` (`:17`), `OBSIDIAN_VAULT_DIR` (`:36`), `TASKLIST` (`:16`). Minor per CLAUDE.md's personal-script framing.
+  - Hardcoded absolute paths, no validation: `WALMART_SCRIPT` (`:20`), `OBSIDIAN_VAULT_DIR` (`:46`), `TASKLIST` (`:16`). Minor per CLAUDE.md's personal-script framing.
   - PII (shopping items, vault questions) logged plaintext at INFO into unrotated per-day logs (`logs/`); no retention policy. (Claude)
-  - Redundant post-loop `save_seen()` (`assistant.py:753`) — already called inside the loop. (AGY)
+  - Redundant post-loop `save_seen()` (`assistant.py:855`) — already called inside the loop (`:852`). (AGY)
   - No `--check-deps` diagnostic for silent launchd/OAuth failures flagged in CLAUDE.md. (AGY)
 
 ### Testing gaps to backfill
@@ -53,6 +54,7 @@ by symbol name, not line number, before editing.
 
 ## Completed
 
+- [x] **Trigger false positives.** Walmart and Obsidian triggers are anchored to intent-shaped phrasings instead of bare substrings, so "Read Walmart earnings report" / "Call Walmart" / "buy obsidian polish stone" now go to Todoist. `extract_obsidian_question()` strips a leading trigger only, so "what's in my obsidian vault about taxes" reaches `claude -p` intact. Routing moved into one `classify_route()` helper shared by the loop and the prefetch filter. Added a `Todoist:` escape prefix (stripped from the created task) for titles the anchors can't disambiguate. Dropped form: bare "pretzels Walmart" (trailing "walmart" now needs on/at/from).
 - [x] **Batch no longer halts on one bad task.** The routing + mark-done section of the `sync()` loop is wrapped per task: a failure is logged with traceback, counted, and the task left unseen; the run continues. Summary line is now `Synced N new task(s), M failed.` so a partial sync is not silent.
 - [x] **Answer loss when notes write fails.** `mark_task_title_done()` now returns `bool` instead of swallowing silently. Help/Obsidian treat `False` as a failure (task left unseen, retried next poll); Walmart/Todoist still ignore it, since there the patch is cosmetic and un-seeing would duplicate the push. Accepted cost: an Obsidian retry re-pays ~$0.82 and yields a different answer — better than losing it.
 - [x] **Duplicate-title cache crash.** New Todoist tasks are cached with `"id": None`; the "existing" branch returns early on a null id instead of running `td task update new_task_placeholder`. Regression test added. (Narrower than first reported: `len(cmd) > 4` already gated the call, so only duplicates carrying a due date or new notes actually crashed.)
@@ -66,6 +68,7 @@ by symbol name, not line number, before editing.
 
 ## Known limitations (accepted, KISS)
 
+- **Residual trigger false positives.** A title that *starts* with a trigger word still routes on it: "Walmart earnings report" goes to the cart, "Obsidian polish stone" bills a `claude -p` call. Distinguishing those from "Walmart: milk" needs semantics, not regex. Workaround is the escape prefix: "Todoist: Walmart earnings report".
 - **Keyring/Interactive Auth in non-TTY**: Since background daemon/scheduler execution runs in non-interactive environments, automated OAuth re-authentication is prevented via TTY checks and exits cleanly to avoid hanging. Manual execution is required to refresh auth if tokens expire.
 - **Obsidian `claude -p` auth under launchd is unverified.** Validated interactively (manual terminal run); unattended scheduled runs use the same subscription/OAuth login but that path hasn't been confirmed to work with no GUI session present. If Obsidian tasks never complete via the scheduled job, check this first.
 - **Obsidian retry cost.** Unlike Walmart's free local AppleScript retries, each `claude -p` attempt costs real money (~$0.82 observed, capped at `OBSIDIAN_MAX_BUDGET_USD` per call). A permanently-broken Obsidian task retries every ~20 minutes until fixed or noticed. This loop now has **two** entry points: `ask_obsidian()` failing (free-ish, fails before billing much), and — since the answer-loss fix — `ask_obsidian()` *succeeding* and the notes write then failing permanently, which bills the full ~$0.82 on every iteration. A plausible permanent trigger: `build_updated_notes()` caps at 8192 *characters*, so a multi-byte answer could pass the cap and still be rejected if Google enforces 8192 *bytes*. Non-zero exit status (see per-task failure isolation) is the signal that this is happening.

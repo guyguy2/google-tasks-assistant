@@ -27,8 +27,15 @@ WALMART_TIMEOUT_SECONDS = 120
 WALMART_WALL_CLOCK_BUFFER_SECONDS = 60
 WALMART_MAX_ATTEMPTS = 3
 WALMART_RESULT_PATTERN = re.compile(r"(\d+)/(\d+) items added to cart")
+# Anchored to shopping-shaped phrasings rather than a bare "walmart" substring, so real
+# tasks like "Read Walmart earnings report" or "Call Walmart" don't get driven into Chrome.
+# The trailing form deliberately requires on/at/from ("pretzels at walmart"), since bare
+# "<something> walmart" is what made "Call Walmart" try to cart the word "Call".
 WALMART_TRIGGER = re.compile(
-    r"walmart|add\s+.*\s+to\s+(?:the\s+)?(?:walmart\s+)?cart|add\s+to\s+(?:the\s+)?(?:walmart\s+)?cart",
+    r"^\s*walmart\b"                                                     # "Walmart: milk", "Walmart Cart. ...", "Walmart."
+    r"|\b(?:on|at|from)\s+walmart\b\s*[.!?]*\s*$"                        # "buy pretzels at Walmart"
+    r"|^\s*(?:add|buy|order|get|grab|pick\s+up|purchase)\b.*\bwalmart\b"  # "Buy walmart milk"
+    r"|^\s*add\b.*\bto\s+(?:the\s+)?(?:walmart\s+)?cart\b",              # "add milk and bread to the cart"
     re.IGNORECASE
 )
 # Leftover text extract_walmart_item() returns when the title is pure trigger
@@ -39,7 +46,13 @@ WALMART_BARE_LEFTOVERS = {"walmart", "cart", "walmart cart"}
 OBSIDIAN_VAULT_DIR = "~/Google Drive/My Drive/ObsidianVault"
 OBSIDIAN_TIMEOUT_SECONDS = 240  # ~10x the observed ~23s baseline; single attempt, no retry loop
 OBSIDIAN_MAX_BUDGET_USD = 2.00  # ~2.4x the observed ~$0.82 baseline; passed to `claude -p --max-budget-usd`
-OBSIDIAN_TRIGGER = re.compile(r"\bobsidian\b", re.IGNORECASE)
+# Leading trigger word, or an explicit "obsidian vault"/"obsidian notes" reference anywhere.
+# A bare "obsidian" substring would bill a `claude -p` call for "buy obsidian polish stone".
+OBSIDIAN_TRIGGER = re.compile(
+    r"^\s*(?:ask\s+)?obsidian\b"
+    r"|\bobsidian\s+(?:vault|notes)\b",
+    re.IGNORECASE
+)
 # Leftover text extract_obsidian_question() can return when the title is pure
 # trigger noise ("Obsidian", "Obsidian Vault") with no real question - the question
 # then lives in notes instead. Mirrors WALMART_BARE_LEFTOVERS.
@@ -49,6 +62,11 @@ OBSIDIAN_ANSWER_HEADER = "\n\n--- Obsidian answer ---\n"
 OBSIDIAN_ANSWER_HEADER_BARE = "Obsidian answer:\n"
 OBSIDIAN_TRUNCATION_SUFFIX = "\n...[truncated]"
 
+# Escape hatch: an explicit "Todoist: " prefix forces the Todoist route and is stripped from
+# the created task's title. The anchored triggers above still can't tell "Walmart: milk" from
+# "Walmart earnings report", so this is the way to say "just make it a task".
+TODOIST_TRIGGER = re.compile(r"^\s*todoist\s*[:\-]\s*(.+)$", re.IGNORECASE)
+
 # Whole-title match only (not a substring match like WALMART_TRIGGER/OBSIDIAN_TRIGGER) -
 # "help" and "ask" are common words that could otherwise hijack real tasks like
 # "Help me buy milk".
@@ -57,14 +75,21 @@ HELP_ANSWER_HEADER = "\n\n--- Help ---\n"
 HELP_ANSWER_HEADER_BARE = ""  # HELP_TEXT is self-descriptive; no header needed when notes were empty
 HELP_TEXT = (
     "Here's what you can ask me:\n\n"
-    "Walmart cart - include \"walmart\" or \"add ... to cart\" in the title.\n"
-    "  e.g. \"Walmart: milk, eggs\" or \"Add bananas to cart\"\n"
-    "  Items can also (or instead) go in the notes.\n\n"
-    "Obsidian vault Q&A - include \"obsidian\" in the title.\n"
+    "Walmart cart - start the title with \"walmart\", start it with a buying verb\n"
+    "  and mention walmart, end it with \"at/on/from walmart\", or say\n"
+    "  \"add ... to cart\".\n"
+    "  e.g. \"Walmart: milk, eggs\" / \"Buy bananas at walmart\" / \"Add bananas to cart\"\n"
+    "  Items can also (or instead) go in the notes.\n"
+    "  Not triggered: \"walmart\" elsewhere in the title, e.g. \"Call Walmart\".\n\n"
+    "Obsidian vault Q&A - start the title with \"obsidian\" (or \"ask obsidian\"),\n"
+    "  or mention \"obsidian vault\" / \"obsidian notes\" anywhere in it.\n"
     "  e.g. \"Obsidian: what did I write about X?\"\n"
-    "  The question can also (or instead) go in the notes.\n\n"
+    "  The question can also (or instead) go in the notes.\n"
+    "  Not triggered: \"obsidian\" as an ordinary word, e.g. \"buy obsidian polish\".\n\n"
     "Todoist - the default. Anything that doesn't match the above becomes\n"
-    "  a Todoist task with the same title, due date, and notes. No keyword needed.\n\n"
+    "  a Todoist task with the same title, due date, and notes. No keyword needed.\n"
+    "  To force it, start the title with \"Todoist: \" - the prefix is stripped,\n"
+    "  so \"Todoist: read Walmart earnings report\" becomes a plain task.\n\n"
     "Help - title \"help\" or \"what can I ask you\" shows this message."
 )
 
@@ -402,6 +427,27 @@ def send_to_todoist(title: str, due: str | None, notes: str | None = None, todoi
             logger.error(f"Failed to create Todoist task: {err_msg}")
             raise
 
+def classify_route(title: str) -> str:
+    """Returns the route a task title takes: "todoist", "help", "walmart" or "obsidian".
+    Single source of truth for both the sync() loop and its Todoist-prefetch filter -
+    they must never disagree about where a task is going."""
+    if TODOIST_TRIGGER.match(title):
+        return "todoist"  # explicit escape hatch, checked first so it beats every trigger
+    if HELP_TRIGGER.match(title):
+        return "help"
+    if WALMART_TRIGGER.search(title):
+        return "walmart"
+    if OBSIDIAN_TRIGGER.search(title):
+        return "obsidian"
+    return "todoist"
+
+
+def strip_todoist_prefix(title: str) -> str:
+    """Removes an explicit "Todoist: " escape prefix so it doesn't end up in the task title."""
+    match = TODOIST_TRIGGER.match(title)
+    return match.group(1).strip() if match else title
+
+
 def extract_walmart_item(title: str) -> str:
     """Extracts the clean item name from a Walmart task title."""
     # 1. Normalize spacing
@@ -428,7 +474,9 @@ def extract_walmart_item(title: str) -> str:
     if match and match.group(1).strip():
         return match.group(1).strip()
 
-    # 5. Match "<something> on/at/from walmart" or "<something> walmart"
+    # 5. Match "<something> on/at/from walmart" or "<something> walmart". Looser than
+    # WALMART_TRIGGER (which requires the preposition) on purpose: by the time we get here
+    # the task has already been routed, and this also runs over notes-derived text.
     match = re.search(r"^(.+?)\s+(?:on|at|from)?\s*walmart$", item, re.IGNORECASE)
     if match:
         return match.group(1).strip()
@@ -465,9 +513,10 @@ def extract_obsidian_question(title: str) -> str:
     if match:
         return match.group(1).strip()
 
-    # No separator - strip the trigger word(s), see what's left.
-    stripped = re.sub(r"^ask\s+obsidian\b", "", item, flags=re.IGNORECASE)
-    stripped = re.sub(r"\bobsidian\b", "", stripped, flags=re.IGNORECASE)
+    # No separator - strip a *leading* trigger word only. Stripping "obsidian" mid-sentence
+    # would mangle a question that legitimately mentions it ("what's in my obsidian vault"
+    # -> "what's in my vault"), and such titles reach here via the trigger's vault/notes rule.
+    stripped = re.sub(r"^\s*(?:ask\s+)?obsidian\b", "", item, flags=re.IGNORECASE)
     return re.sub(r"\s+", " ", stripped).strip(" ?.:-,")
 
 def split_items(item_str: str) -> list[str]:
@@ -706,14 +755,12 @@ def sync(tasklist: str = TASKLIST) -> int:
         failed = 0
         tasks = fetch_tasks(tasklist)
 
-        # Pre-fetch Todoist tasks *only* if we have unseen, non-Walmart tasks to process
+        # Pre-fetch Todoist tasks *only* if we have unseen tasks that will actually use them
         unseen_todoist_tasks = [
             t for t in tasks
             if t.get("id") not in seen
             and (t.get("title") or "").strip()
-            and not WALMART_TRIGGER.search(t.get("title", ""))
-            and not OBSIDIAN_TRIGGER.search(t.get("title", ""))
-            and not HELP_TRIGGER.match(t.get("title", ""))
+            and classify_route((t.get("title") or "").strip()) == "todoist"
         ]
 
         todoist_cache = {}
@@ -735,11 +782,12 @@ def sync(tasklist: str = TASKLIST) -> int:
             # the next poll retries it, and the remaining tasks still get processed.
             try:
                 notes_for_done = None  # only the Obsidian and Help branches set this
-                if HELP_TRIGGER.match(title):
+                route = classify_route(title)
+                if route == "help":
                     notes = (task.get("notes") or "").strip()
                     notes_for_done = build_updated_notes(notes, HELP_TEXT, HELP_ANSWER_HEADER, HELP_ANSWER_HEADER_BARE)
                     print(f"  [help] {title}")
-                elif WALMART_TRIGGER.search(title):
+                elif route == "walmart":
                     item_name = extract_walmart_item(title)
                     notes = (task.get("notes") or "").strip()
                     if notes:
@@ -753,7 +801,7 @@ def sync(tasklist: str = TASKLIST) -> int:
                     add_to_cart(items)
                     for item in items:
                         print(f"  [walmart] {item}")
-                elif OBSIDIAN_TRIGGER.search(title):
+                elif route == "obsidian":
                     notes = (task.get("notes") or "").strip()
                     title_question = extract_obsidian_question(title)
                     if title_question.strip(" ?.:-,").lower() in OBSIDIAN_BARE_LEFTOVERS:
@@ -772,8 +820,11 @@ def sync(tasklist: str = TASKLIST) -> int:
                     print(f"  [obsidian] {title}")
                     notes_for_done = build_updated_notes(notes, answer)
                 else:
+                    # The Google Task keeps its original title (mark_task_title_done patches
+                    # that one); only the Todoist copy drops the "Todoist: " escape prefix.
+                    todoist_title = strip_todoist_prefix(title)
                     logger.info("Routing task to Todoist.")
-                    send_to_todoist(title, task.get("due"), task.get("notes"), todoist_cache)
+                    send_to_todoist(todoist_title, task.get("due"), task.get("notes"), todoist_cache)
 
                 if notes_for_done is not None:
                     # The answer only exists inside this patch call, so a failure here means
@@ -825,15 +876,20 @@ What is possible:
      - If a task with the same title already exists in Todoist, it updates
        the existing task (updating due date, appending new notes) instead
        of creating a duplicate.
+     - Titles starting with "Todoist: " are forced down this route, with
+       the prefix stripped, as an escape hatch from the routes below.
 
   2. Walmart Auto-Routing:
-     Tasks containing "walmart" or "add to cart" (case-insensitive) are
-     automatically routed to Walmart. The script calls an AppleScript to
-     open Google Chrome and add the item directly to your Walmart shopping
-     cart, completely bypassing Todoist.
+     Shopping-shaped titles are routed to Walmart: ones starting with
+     "walmart", starting with a buying verb and mentioning walmart, ending
+     in "at/on/from walmart", or saying "add ... to cart". The script calls
+     an AppleScript to open Google Chrome and add the item directly to your
+     Walmart shopping cart, completely bypassing Todoist. A stray mention
+     ("Call Walmart") does not trigger it.
 
   3. Obsidian Vault Q&A Routing:
-     Tasks containing "obsidian" (case-insensitive) have the rest of the
+     Titles starting with "obsidian"/"ask obsidian", or mentioning
+     "obsidian vault"/"obsidian notes", have the rest of the
      title (and/or notes) treated as a question, answered by running
      `claude -p` headless, read-only, against the Obsidian vault. The
      answer is appended to the task's notes (original notes preserved).
