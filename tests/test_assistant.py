@@ -291,8 +291,8 @@ class TestAssistant(unittest.TestCase):
         mock_fetch_td.return_value = {}
         mock_add.side_effect = RuntimeError("Failed to add ['milk'] to Walmart cart after 3 attempts.")
 
-        with self.assertRaises(RuntimeError):
-            assistant.sync()
+        # A failing task is logged and skipped, not re-raised out of sync()
+        assistant.sync()
 
         # mark_task_title_done must not run for a task whose Walmart action failed
         mock_mark_done.assert_not_called()
@@ -622,8 +622,8 @@ class TestAssistant(unittest.TestCase):
         mock_fetch_td.return_value = {}
         mock_ask.side_effect = RuntimeError("claude -p timed out")
 
-        with self.assertRaises(RuntimeError):
-            assistant.sync()
+        # A failing task is logged and skipped, not re-raised out of sync()
+        assistant.sync()
 
         mock_mark_done.assert_not_called()
         self.assertNotIn("task_fail", assistant.load_seen())
@@ -657,6 +657,203 @@ class TestAssistant(unittest.TestCase):
 
         mock_add.assert_called_once()
         mock_ask.assert_not_called()
+
+    def test_help_trigger_matches_whole_title_only(self):
+        matches = ["help", "Help", "HELP", "help?", "Help!", "  help  ",
+                   "what can I ask you", "what can I ask", "What can I ask you?"]
+        non_matches = ["Help me buy milk", "what can I ask my boss",
+                        "I need help", "help with walmart order"]
+        for title in matches:
+            self.assertIsNotNone(assistant.HELP_TRIGGER.match(title), f"expected match: {title!r}")
+        for title in non_matches:
+            self.assertIsNone(assistant.HELP_TRIGGER.match(title), f"expected no match: {title!r}")
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    def test_sync_routes_help_task_and_replies_with_guide(self, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_help", "title": "help"},
+        ]
+        mock_fetch_td.return_value = {}
+
+        assistant.sync()
+
+        mock_mark_done.assert_called_once_with(
+            assistant.TASKLIST, "task_help", "help",
+            notes=assistant.HELP_TEXT  # bare header is "", so a fresh task's notes are just the guide
+        )
+        self.assertIn("task_help", assistant.load_seen())
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    def test_sync_help_task_preserves_existing_notes(self, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_help_notes", "title": "What can I ask you?", "notes": "my existing note"},
+        ]
+        mock_fetch_td.return_value = {}
+
+        assistant.sync()
+
+        notes_arg = mock_mark_done.call_args.kwargs["notes"]
+        self.assertEqual(notes_arg, "my existing note" + assistant.HELP_ANSWER_HEADER + assistant.HELP_TEXT)
+        self.assertNotIn("Obsidian answer", notes_arg)
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.send_to_todoist")
+    def test_sync_help_lookalike_title_routes_to_todoist_normally(self, mock_send, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_real", "title": "Help me buy milk"},
+        ]
+        mock_fetch_td.return_value = {}
+
+        assistant.sync()
+
+        mock_send.assert_called_once()
+        args = mock_send.call_args[0]
+        self.assertEqual(args[0], "Help me buy milk")
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    def test_sync_does_not_prefetch_todoist_when_only_help_tasks_present(self, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_help", "title": "help"},
+        ]
+
+        assistant.sync()
+
+        mock_fetch_td.assert_not_called()
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.send_to_todoist")
+    @patch("assistant.add_to_cart")
+    def test_sync_continues_past_a_failing_task(self, mock_add, mock_send, mock_fetch, mock_fetch_td, mock_mark_done):
+        # First task blows up; the second one must still be processed in the same run.
+        mock_fetch.return_value = [
+            {"id": "task_fail", "title": "Buy walmart milk"},
+            {"id": "task_ok", "title": "Call Bob"},
+        ]
+        mock_fetch_td.return_value = {}
+        mock_add.side_effect = RuntimeError("Failed to add ['milk'] to Walmart cart after 3 attempts.")
+
+        assistant.sync()
+
+        mock_send.assert_called_once()
+        self.assertEqual(mock_send.call_args[0][0], "Call Bob")
+
+        seen = assistant.load_seen()
+        self.assertIn("task_ok", seen)
+        self.assertNotIn("task_fail", seen)
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.ask_obsidian")
+    def test_sync_leaves_obsidian_task_unseen_when_notes_write_fails(self, mock_ask, mock_fetch, mock_fetch_td, mock_mark_done):
+        # The answer only exists inside the patch call, so a failed write must be retried.
+        mock_fetch.return_value = [
+            {"id": "task_obsidian", "title": "Obsidian: what did I write about X?"},
+        ]
+        mock_ask.return_value = "the answer"
+        mock_mark_done.return_value = False
+
+        assistant.sync()
+
+        mock_mark_done.assert_called_once()
+        self.assertNotIn("task_obsidian", assistant.load_seen())
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    def test_sync_leaves_help_task_unseen_when_notes_write_fails(self, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_help", "title": "help"},
+        ]
+        mock_mark_done.return_value = False
+
+        assistant.sync()
+
+        self.assertNotIn("task_help", assistant.load_seen())
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.send_to_todoist")
+    def test_sync_still_marks_todoist_task_seen_when_rename_fails(self, mock_send, mock_fetch, mock_fetch_td, mock_mark_done):
+        # Asymmetry with the two tests above is deliberate: for Todoist/Walmart the patch is
+        # cosmetic and the push already happened, so un-seeing would duplicate the task.
+        mock_fetch.return_value = [
+            {"id": "task_todoist", "title": "Call Bob"},
+        ]
+        mock_fetch_td.return_value = {}
+        mock_mark_done.return_value = False
+
+        assistant.sync()
+
+        mock_send.assert_called_once()
+        self.assertIn("task_todoist", assistant.load_seen())
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("subprocess.run")
+    def test_sync_duplicate_titles_in_one_batch_do_not_update_a_placeholder_id(
+        self, mock_run, mock_fetch, mock_fetch_td, mock_mark_done
+    ):
+        # Two Google Tasks with the same title in one run: the first creates the Todoist task
+        # and caches it with a null id; the second must not run `td task update <placeholder>`.
+        mock_fetch.return_value = [
+            {"id": "task_a", "title": "Buy bread", "due": "2026-07-04T00:00:00Z"},
+            {"id": "task_b", "title": "Buy bread", "due": "2026-07-05T00:00:00Z"},
+        ]
+        mock_fetch_td.return_value = {}
+
+        assistant.sync()
+
+        commands = [call[0][0] for call in mock_run.call_args_list]
+        self.assertEqual(len(commands), 1)
+        self.assertEqual(commands[0][:3], ["td", "task", "add"])
+        self.assertEqual(assistant.load_seen(), {"task_a", "task_b"})
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.send_to_todoist")
+    @patch("assistant.add_to_cart")
+    def test_sync_returns_failed_count(self, mock_add, mock_send, mock_fetch, mock_fetch_td, mock_mark_done):
+        # __main__ turns a non-zero return into a non-zero exit - the only failure signal
+        # launchd gets now that per-task errors no longer propagate.
+        mock_fetch.return_value = [
+            {"id": "task_fail", "title": "Buy walmart milk"},
+            {"id": "task_ok", "title": "Call Bob"},
+        ]
+        mock_fetch_td.return_value = {}
+        mock_add.side_effect = RuntimeError("boom")
+
+        self.assertEqual(assistant.sync(), 1)
+
+        mock_add.side_effect = None
+        assistant.save_seen(set())
+        self.assertEqual(assistant.sync(), 0)
+
+    @patch("subprocess.run")
+    def test_mark_task_title_done_returns_false_on_timeout(self, mock_run):
+        import subprocess
+        mock_run.side_effect = subprocess.TimeoutExpired("gws", assistant.CLI_TIMEOUT_SECONDS)
+
+        # Must not propagate: the routing work is already done by this point
+        self.assertFalse(assistant.mark_task_title_done("list123", "task456", "Call Bob"))
+        self.mock_logger.warning.assert_called()
+
+    @patch("subprocess.run")
+    def test_mark_task_title_done_returns_true_on_success(self, mock_run):
+        self.assertTrue(assistant.mark_task_title_done("list123", "task456", "Call Bob"))
 
 
 if __name__ == "__main__":

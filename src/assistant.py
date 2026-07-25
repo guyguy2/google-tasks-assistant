@@ -14,6 +14,9 @@ logger = logging.getLogger("assistant")
 
 STATE_FILE = Path(__file__).parent.parent / "state.json"
 TASKLIST = "@default"  # "My Tasks" list ID
+# Every `gws`/`td` call gets this; a hung CLI would otherwise block the whole run
+# with no launchd recovery. Walmart and Obsidian have their own, longer budgets.
+CLI_TIMEOUT_SECONDS = 60
 WALMART_SCRIPT = "~/dev/automation/claude-chrome-walmart/walmart_cart.applescript"
 WALMART_TIMEOUT_SECONDS = 120
 # subprocess's `timeout` uses a monotonic clock, which pauses across macOS sleep -
@@ -45,6 +48,25 @@ GOOGLE_TASKS_NOTES_MAX_CHARS = 8192  # documented Google Tasks API limit on Task
 OBSIDIAN_ANSWER_HEADER = "\n\n--- Obsidian answer ---\n"
 OBSIDIAN_ANSWER_HEADER_BARE = "Obsidian answer:\n"
 OBSIDIAN_TRUNCATION_SUFFIX = "\n...[truncated]"
+
+# Whole-title match only (not a substring match like WALMART_TRIGGER/OBSIDIAN_TRIGGER) -
+# "help" and "ask" are common words that could otherwise hijack real tasks like
+# "Help me buy milk".
+HELP_TRIGGER = re.compile(r"^\s*(help|what can i ask(?:\s+you)?)\s*[?!.]*\s*$", re.IGNORECASE)
+HELP_ANSWER_HEADER = "\n\n--- Help ---\n"
+HELP_ANSWER_HEADER_BARE = ""  # HELP_TEXT is self-descriptive; no header needed when notes were empty
+HELP_TEXT = (
+    "Here's what you can ask me:\n\n"
+    "Walmart cart - include \"walmart\" or \"add ... to cart\" in the title.\n"
+    "  e.g. \"Walmart: milk, eggs\" or \"Add bananas to cart\"\n"
+    "  Items can also (or instead) go in the notes.\n\n"
+    "Obsidian vault Q&A - include \"obsidian\" in the title.\n"
+    "  e.g. \"Obsidian: what did I write about X?\"\n"
+    "  The question can also (or instead) go in the notes.\n\n"
+    "Todoist - the default. Anything that doesn't match the above becomes\n"
+    "  a Todoist task with the same title, due date, and notes. No keyword needed.\n\n"
+    "Help - title \"help\" or \"what can I ask you\" shows this message."
+)
 
 
 def setup_logging() -> None:
@@ -143,6 +165,7 @@ def _gws_tasks_list(params: dict) -> subprocess.CompletedProcess:
         capture_output=True,
         text=True,
         check=True,
+        timeout=CLI_TIMEOUT_SECONDS,
     )
 
 
@@ -243,6 +266,7 @@ def fetch_todoist_tasks() -> dict[str, dict]:
             capture_output=True,
             text=True,
             check=True,
+            timeout=CLI_TIMEOUT_SECONDS,
         )
         data = json.loads(result.stdout)
         if isinstance(data, dict):
@@ -301,7 +325,14 @@ def send_to_todoist(title: str, due: str | None, notes: str | None = None, todoi
         existing_task = find_todoist_task(title)
 
     if existing_task:
-        task_id = existing_task["id"]
+        task_id = existing_task.get("id")
+        if not task_id:
+            # Cached with a null id by the create branch below: this same run just created
+            # a task with this title, so there is nothing to reconcile against Todoist.
+            logger.info(f"Todoist task '{title}' was already created earlier in this run; skipping update.")
+            print(f"  [todoist] (already created this run) {title}")
+            return
+
         existing_desc = existing_task.get("description", "") or ""
         new_desc = existing_desc
 
@@ -326,7 +357,7 @@ def send_to_todoist(title: str, due: str | None, notes: str | None = None, todoi
         if len(cmd) > 4:
             logger.info(f"Updating Todoist task {task_id} ('{title}'). Changes: {', '.join(changes)}")
             try:
-                subprocess.run(cmd, check=True)
+                subprocess.run(cmd, check=True, timeout=CLI_TIMEOUT_SECONDS)
                 logger.info(f"Successfully updated Todoist task {task_id}.")
                 print(f"  [todoist] (updated) {title}")
                 
@@ -351,7 +382,7 @@ def send_to_todoist(title: str, due: str | None, notes: str | None = None, todoi
                 cmd.extend(["--description", notes_clean])
         logger.info(f"Creating new Todoist task: '{title}' (due: {due_date})")
         try:
-            subprocess.run(cmd, check=True)
+            subprocess.run(cmd, check=True, timeout=CLI_TIMEOUT_SECONDS)
             logger.info(f"Successfully created Todoist task.")
             print(f"  [todoist] (created) {title}")
             
@@ -359,7 +390,9 @@ def send_to_todoist(title: str, due: str | None, notes: str | None = None, todoi
             if todoist_cache is not None:
                 key = title.strip().lower()
                 todoist_cache[key] = {
-                    "id": "new_task_placeholder",
+                    # `td task add` doesn't report the new id; a null id tells the "existing"
+                    # branch above that this title was created in this same run.
+                    "id": None,
                     "content": title,
                     "description": notes.strip() if notes else "",
                     "due": {"date": due_date}
@@ -594,32 +627,42 @@ def ask_obsidian(question: str) -> str:
     return answer
 
 
-def build_updated_notes(original_notes: str, answer: str) -> str:
-    """Appends the Obsidian answer to existing notes (never replaces - the original
-    notes may themselves be the question, in the bare-title case). Truncates the
-    ANSWER, never the user's original notes, to stay within Google Tasks' documented
+def build_updated_notes(
+    original_notes: str,
+    answer: str,
+    header: str = OBSIDIAN_ANSWER_HEADER,
+    header_bare: str = OBSIDIAN_ANSWER_HEADER_BARE,
+) -> str:
+    """Appends `answer` to existing notes (never replaces - the original notes may
+    themselves be the question, in the bare-title case). `header`/`header_bare`
+    default to the Obsidian-answer headers; callers (e.g. the Help branch) pass
+    their own to label the appended text correctly. Truncates the ANSWER, never
+    the user's original notes, to stay within Google Tasks' documented
     8192-character notes limit."""
     original = (original_notes or "").strip()
-    prefix, header = (original, OBSIDIAN_ANSWER_HEADER) if original else ("", OBSIDIAN_ANSWER_HEADER_BARE)
-    combined = f"{prefix}{header}{answer}"
+    prefix, chosen_header = (original, header) if original else ("", header_bare)
+    combined = f"{prefix}{chosen_header}{answer}"
 
     if len(combined) <= GOOGLE_TASKS_NOTES_MAX_CHARS:
         return combined
 
-    budget = GOOGLE_TASKS_NOTES_MAX_CHARS - len(prefix) - len(header) - len(OBSIDIAN_TRUNCATION_SUFFIX)
+    budget = GOOGLE_TASKS_NOTES_MAX_CHARS - len(prefix) - len(chosen_header) - len(OBSIDIAN_TRUNCATION_SUFFIX)
     if budget <= 0:
-        logger.warning("Original notes already at/near the 8192-char Tasks limit; cannot append Obsidian answer.")
+        logger.warning("Original notes already at/near the 8192-char Tasks limit; cannot append answer.")
         return original[:GOOGLE_TASKS_NOTES_MAX_CHARS]
 
-    return f"{prefix}{header}{answer[:budget]}{OBSIDIAN_TRUNCATION_SUFFIX}"
+    return f"{prefix}{chosen_header}{answer[:budget]}{OBSIDIAN_TRUNCATION_SUFFIX}"
 
 
-def mark_task_title_done(tasklist: str, task_id: str, title: str, notes: str | None = None) -> None:
+def mark_task_title_done(tasklist: str, task_id: str, title: str, notes: str | None = None) -> bool:
     """Appends ' DONE' to the Google Task's title after it's been successfully synced.
     If `notes` is not None, it's included in the same patch call (single combined gws
-    call) so the Obsidian answer lands atomically with the DONE rename.
-    Best-effort: the task is already pushed/asked and marked seen by this point, so a
-    patch failure (title and/or notes) is logged and swallowed rather than failing the sync."""
+    call) so the Obsidian/Help answer lands atomically with the DONE rename.
+
+    Never raises - returns True on success, False on failure. The Walmart/Todoist routes
+    treat the patch as cosmetic and ignore the result; the Help/Obsidian routes carry the
+    answer in `notes`, so for them a False means the answer was NOT persisted and the
+    caller must leave the task unseen for a later retry."""
     new_title = f"{title} DONE"
     params = {"tasklist": tasklist, "task": task_id}
     body = {"title": new_title}
@@ -631,23 +674,36 @@ def mark_task_title_done(tasklist: str, task_id: str, title: str, notes: str | N
             capture_output=True,
             text=True,
             check=True,
+            timeout=CLI_TIMEOUT_SECONDS,
         )
         logger.info(
             f"Marked task {task_id} done in title: '{new_title}'"
             + (" (notes updated)" if notes is not None else "")
         )
+        return True
+    except subprocess.TimeoutExpired:
+        # Must not propagate: for Walmart/Todoist the work is already done and the task is
+        # about to be marked seen; letting a hung patch escape would leave it unseen and
+        # re-pushed on the next poll.
+        logger.warning(f"Timed out after {CLI_TIMEOUT_SECONDS}s marking task {task_id} done in title/notes.")
+        return False
     except subprocess.CalledProcessError as e:
         err_msg = _parse_error_message(e)
         logger.warning(f"Failed to mark task {task_id} done in title/notes: {err_msg}")
+        return False
 
 
-def sync(tasklist: str = TASKLIST) -> None:
+def sync(tasklist: str = TASKLIST) -> int:
+    """Processes every unseen task in `tasklist` and returns the number that failed.
+    A per-task failure never aborts the batch; the caller turns a non-zero count into a
+    non-zero exit status, which is the only failure signal launchd sees."""
     setup_logging()
     logger.info(f"Starting sync process for tasklist ID: {tasklist}")
 
     try:
         seen = load_seen()
         synced = 0
+        failed = 0
         tasks = fetch_tasks(tasklist)
 
         # Pre-fetch Todoist tasks *only* if we have unseen, non-Walmart tasks to process
@@ -657,6 +713,7 @@ def sync(tasklist: str = TASKLIST) -> None:
             and (t.get("title") or "").strip()
             and not WALMART_TRIGGER.search(t.get("title", ""))
             and not OBSIDIAN_TRIGGER.search(t.get("title", ""))
+            and not HELP_TRIGGER.match(t.get("title", ""))
         ]
 
         todoist_cache = {}
@@ -674,54 +731,80 @@ def sync(tasklist: str = TASKLIST) -> None:
                 continue
 
             logger.info(f"Processing new task: '{title}' (ID: {tid})")
-            notes_for_done = None  # only the Obsidian branch sets this
-            if WALMART_TRIGGER.search(title):
-                item_name = extract_walmart_item(title)
-                notes = (task.get("notes") or "").strip()
-                if notes:
-                    if item_name.strip(" .:-,").lower() in WALMART_BARE_LEFTOVERS:
-                        item_name = ""
-                    item_text = f"{item_name}\n{notes}" if item_name else notes
+            # One bad task must not abort the batch: on failure the task is left unseen so
+            # the next poll retries it, and the remaining tasks still get processed.
+            try:
+                notes_for_done = None  # only the Obsidian and Help branches set this
+                if HELP_TRIGGER.match(title):
+                    notes = (task.get("notes") or "").strip()
+                    notes_for_done = build_updated_notes(notes, HELP_TEXT, HELP_ANSWER_HEADER, HELP_ANSWER_HEADER_BARE)
+                    print(f"  [help] {title}")
+                elif WALMART_TRIGGER.search(title):
+                    item_name = extract_walmart_item(title)
+                    notes = (task.get("notes") or "").strip()
+                    if notes:
+                        if item_name.strip(" .:-,").lower() in WALMART_BARE_LEFTOVERS:
+                            item_name = ""
+                        item_text = f"{item_name}\n{notes}" if item_name else notes
+                    else:
+                        item_text = item_name
+                    items = split_items(item_text)
+                    logger.info(f"Task matches Walmart trigger. Routing {items} to Walmart cart.")
+                    add_to_cart(items)
+                    for item in items:
+                        print(f"  [walmart] {item}")
+                elif OBSIDIAN_TRIGGER.search(title):
+                    notes = (task.get("notes") or "").strip()
+                    title_question = extract_obsidian_question(title)
+                    if title_question.strip(" ?.:-,").lower() in OBSIDIAN_BARE_LEFTOVERS:
+                        title_question = ""
+                    question = f"{title_question}\n\n{notes}" if (title_question and notes) else (title_question or notes)
+
+                    if not question:
+                        logger.info(
+                            f"Obsidian task '{title}' (ID: {tid}) has no question in title or "
+                            "notes yet; leaving unseen for a later poll."
+                        )
+                        continue  # not a failure - nothing to ask yet; no cost, no seen/DONE
+
+                    logger.info(f"Task matches Obsidian trigger. Asking: {question!r}")
+                    answer = ask_obsidian(question)
+                    print(f"  [obsidian] {title}")
+                    notes_for_done = build_updated_notes(notes, answer)
                 else:
-                    item_text = item_name
-                items = split_items(item_text)
-                logger.info(f"Task matches Walmart trigger. Routing {items} to Walmart cart.")
-                add_to_cart(items)
-                for item in items:
-                    print(f"  [walmart] {item}")
-            elif OBSIDIAN_TRIGGER.search(title):
-                notes = (task.get("notes") or "").strip()
-                title_question = extract_obsidian_question(title)
-                if title_question.strip(" ?.:-,").lower() in OBSIDIAN_BARE_LEFTOVERS:
-                    title_question = ""
-                question = f"{title_question}\n\n{notes}" if (title_question and notes) else (title_question or notes)
+                    logger.info("Routing task to Todoist.")
+                    send_to_todoist(title, task.get("due"), task.get("notes"), todoist_cache)
 
-                if not question:
-                    logger.info(
-                        f"Obsidian task '{title}' (ID: {tid}) has no question in title or "
-                        "notes yet; leaving unseen for a later poll."
-                    )
-                    continue  # not a failure - nothing to ask yet; no cost, no seen/DONE
+                if notes_for_done is not None:
+                    # The answer only exists inside this patch call, so a failure here means
+                    # it was never persisted: leave the task unseen and let a later poll redo it
+                    # (for Obsidian that re-pays the ~$0.82 - still better than losing the answer).
+                    if not mark_task_title_done(tasklist, tid, title, notes=notes_for_done):
+                        logger.error(
+                            f"Failed to write answer notes for task '{title}' (ID: {tid}); "
+                            "leaving unseen so a later poll retries it."
+                        )
+                        print(f"  [error] {title}: failed to save answer, will retry next run")
+                        failed += 1
+                        continue
+                else:
+                    # Cosmetic rename only - the Walmart/Todoist work is already done, so a
+                    # failure here must not un-see the task and cause a duplicate push.
+                    mark_task_title_done(tasklist, tid, title)
+            except Exception as e:
+                logger.exception(f"Failed to process task '{title}' (ID: {tid}); leaving unseen for a later poll.")
+                print(f"  [error] {title}: {e}")
+                failed += 1
+                continue
 
-                logger.info(f"Task matches Obsidian trigger. Asking: {question!r}")
-                answer = ask_obsidian(question)
-                print(f"  [obsidian] {title}")
-                notes_for_done = build_updated_notes(notes, answer)
-            else:
-                logger.info("Routing task to Todoist.")
-                send_to_todoist(title, task.get("due"), task.get("notes"), todoist_cache)
-
-            if notes_for_done is not None:
-                mark_task_title_done(tasklist, tid, title, notes=notes_for_done)
-            else:
-                mark_task_title_done(tasklist, tid, title)
             seen.add(tid)
             save_seen(seen)
             synced += 1
 
         save_seen(seen)
-        logger.info(f"Sync process completed successfully. Synced {synced} task(s).")
-        print(f"Synced {synced} new task(s).")
+        logger.info(f"Sync process completed. Synced {synced} task(s), {failed} failed.")
+        print(f"Synced {synced} new task(s), {failed} failed.")
+        return failed
     except Exception as e:
         logger.exception("An error occurred during sync execution:")
         raise
@@ -757,12 +840,17 @@ What is possible:
      Bypasses both Todoist and Walmart. If no question is present yet,
      the task is left unprocessed for a later poll rather than failed.
 
-  4. Automatic Authentication Recovery:
+  4. Help:
+     A task titled just "help" or "what can I ask you" gets a guide to
+     all the routes above appended to its notes (original notes preserved),
+     instead of being routed anywhere.
+
+  5. Automatic Authentication Recovery:
      If the Google Workspace CLI (gws) encounters authentication or permission
      issues, the assistant automatically prompts you to log in and re-authorize
      the 'tasks' scope.
 
-  5. Idempotency & De-duplication:
+  6. Idempotency & De-duplication:
      The assistant tracks processed task IDs in state.json and persists changes
      after each successfully processed task, preventing duplicates and ensuring
      runs are always safe to retry if interrupted.
@@ -789,7 +877,12 @@ if __name__ == "__main__":
     logger.info(f"Assistant run started with arguments: {sys.argv[1:]}")
 
     try:
-        sync(sys.argv[1] if len(sys.argv) > 1 else TASKLIST)
+        failed = sync(sys.argv[1] if len(sys.argv) > 1 else TASKLIST)
+        if failed:
+            # Per-task errors no longer abort the run, so a non-zero exit is the only way
+            # launchd (which nobody watches stdout for) sees that something went wrong.
+            logger.error(f"Assistant run finished with {failed} failed task(s).")
+            sys.exit(f"{failed} task(s) failed and were left unseen; they retry next run. See logs/.")
         logger.info("Assistant run finished successfully.")
     except SystemExit as se:
         raise se
