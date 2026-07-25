@@ -1,6 +1,9 @@
 # Local dedup state (runtime data)
 state.json
 
+# Single-instance lock (runtime artifact, never deleted - see single_instance_lock())
+assistant.lock
+
 # Secrets
 .env
 

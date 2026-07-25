@@ -18,17 +18,14 @@ Plan reference: `specs/google-tasks-personal-assistant.html`.
 - Routing consolidated in `classify_route()` — one source of truth for the `sync()` loop and the Todoist-prefetch filter. Triggers are anchored (not bare substrings), with a `Todoist:` escape prefix for titles they can't disambiguate.
 - Per-task failure isolation: one bad task is logged, counted, and left unseen; the batch continues. `sync()` returns the failed count and `__main__` exits non-zero, which is the only failure signal launchd gets.
 - All `gws`/`td` subprocess calls bounded by `CLI_TIMEOUT_SECONDS`.
-- 67 unit tests, all passing (`uv run python -m unittest tests/test_assistant.py`).
+- Overlapping runs prevented by an `fcntl.flock` single-instance lock (`assistant.lock`); a losing run logs a WARNING and exits 0.
+- 74 unit tests, all passing (`uv run python -m unittest tests/test_assistant.py`).
 
 ## Open work
 
 Collated from a 3-agent review (Claude, Grok, AGY) of `src/assistant.py` + `tests/test_assistant.py`.
 Line numbers were re-verified against `src/assistant.py` after the P1/timeout and trigger-anchoring
 work; they drift with every change, so confirm by symbol name before editing.
-
-### P2 — robustness
-
-- [ ] **No lock file / concurrent runs.** 20-min cron, but Walmart alone is 3x120s per task. A long run can overlap the next launchd invocation -> concurrent `state.json` writes race. Add a lockfile guard. Unguarded, untested. (Claude)
 
 ### P3 — quality / maintainability
 
@@ -54,6 +51,7 @@ work; they drift with every change, so confirm by symbol name before editing.
 
 ## Completed
 
+- [x] **No lock file / concurrent runs.** `__main__` wraps `sync()` in `single_instance_lock()` — `fcntl.flock(LOCK_EX|LOCK_NB)` on a gitignored `assistant.lock`. Losing the race logs a WARNING with the holder's pid and exits 0 (an overlap is expected; non-zero stays reserved for per-task failures). No stale-lock policy is needed or wanted: the kernel releases a `flock` when the fd closes, including on SIGKILL and power loss, so a timestamp check would only add the `WALMART_WALL_CLOCK_BUFFER_SECONDS` sleep-clock bug back in. The lock file is never unlinked. Verified live (normal run + a held-lock run that skipped cleanly).
 - [x] **Trigger false positives.** Walmart and Obsidian triggers are anchored to intent-shaped phrasings instead of bare substrings, so "Read Walmart earnings report" / "Call Walmart" / "buy obsidian polish stone" now go to Todoist. `extract_obsidian_question()` strips a leading trigger only, so "what's in my obsidian vault about taxes" reaches `claude -p` intact. Routing moved into one `classify_route()` helper shared by the loop and the prefetch filter. Added a `Todoist:` escape prefix (stripped from the created task) for titles the anchors can't disambiguate. Dropped form: bare "pretzels Walmart" (trailing "walmart" now needs on/at/from).
 - [x] **Batch no longer halts on one bad task.** The routing + mark-done section of the `sync()` loop is wrapped per task: a failure is logged with traceback, counted, and the task left unseen; the run continues. Summary line is now `Synced N new task(s), M failed.` so a partial sync is not silent.
 - [x] **Answer loss when notes write fails.** `mark_task_title_done()` now returns `bool` instead of swallowing silently. Help/Obsidian treat `False` as a failure (task left unseen, retried next poll); Walmart/Todoist still ignore it, since there the patch is cosmetic and un-seeing would duplicate the push. Accepted cost: an Obsidian retry re-pays ~$0.82 and yields a different answer — better than losing it.

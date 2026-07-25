@@ -997,5 +997,68 @@ class TestAssistant(unittest.TestCase):
         self.assertTrue(assistant.mark_task_title_done("list123", "task456", "Call Bob"))
 
 
+class TestSingleInstanceLock(unittest.TestCase):
+
+    def setUp(self):
+        self.test_dir = tempfile.TemporaryDirectory()
+        self.lock_path = Path(self.test_dir.name) / "assistant.lock"
+        self.lock_patcher = patch("assistant.LOCK_FILE", self.lock_path)
+        self.lock_patcher.start()
+        self.logger_patcher = patch("assistant.logger")
+        self.mock_logger = self.logger_patcher.start()
+
+    def tearDown(self):
+        self.lock_patcher.stop()
+        self.logger_patcher.stop()
+        self.test_dir.cleanup()
+
+    def test_acquires_on_fresh_file(self):
+        with assistant.single_instance_lock() as acquired:
+            self.assertTrue(acquired)
+        self.assertTrue(self.lock_path.exists())
+
+    def test_writes_holder_pid(self):
+        import os
+        with assistant.single_instance_lock() as acquired:
+            self.assertTrue(acquired)
+            self.assertEqual(self.lock_path.read_text().strip(), str(os.getpid()))
+
+    def test_second_acquire_is_refused_while_held(self):
+        with assistant.single_instance_lock() as first:
+            self.assertTrue(first)
+            with assistant.single_instance_lock() as second:
+                self.assertFalse(second)
+        self.mock_logger.warning.assert_called_once()
+        self.assertIn("holds", self.mock_logger.warning.call_args[0][0])
+
+    def test_refusal_reports_holder_pid(self):
+        import os
+        with assistant.single_instance_lock():
+            with assistant.single_instance_lock() as second:
+                self.assertFalse(second)
+        self.assertIn(f"pid {os.getpid()}", self.mock_logger.warning.call_args[0][0])
+
+    def test_lock_released_after_context_exit(self):
+        with assistant.single_instance_lock() as first:
+            self.assertTrue(first)
+        with assistant.single_instance_lock() as second:
+            self.assertTrue(second)
+
+    def test_lock_released_when_body_raises(self):
+        with self.assertRaises(RuntimeError):
+            with assistant.single_instance_lock():
+                raise RuntimeError("boom")
+        # The lock must not survive an exception, or one crash wedges every later run
+        with assistant.single_instance_lock() as acquired:
+            self.assertTrue(acquired)
+
+    def test_lock_file_is_not_deleted(self):
+        # Unlinking would let a third process lock a fresh inode while the holder
+        # still owns the old one
+        with assistant.single_instance_lock():
+            pass
+        self.assertTrue(self.lock_path.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

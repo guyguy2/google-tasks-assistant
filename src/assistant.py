@@ -1,5 +1,7 @@
 """Google Tasks personal assistant: pushes new Google Tasks to Todoist."""
 
+import contextlib
+import fcntl
 import json
 import logging
 import os
@@ -13,6 +15,7 @@ from pathlib import Path
 logger = logging.getLogger("assistant")
 
 STATE_FILE = Path(__file__).parent.parent / "state.json"
+LOCK_FILE = Path(__file__).parent.parent / "assistant.lock"
 TASKLIST = "@default"  # "My Tasks" list ID
 # Every `gws`/`td` call gets this; a hung CLI would otherwise block the whole run
 # with no launchd recovery. Walmart and Obsidian have their own, longer budgets.
@@ -110,6 +113,43 @@ def setup_logging() -> None:
         )
         file_handler.setFormatter(formatter)
         logger.addHandler(file_handler)
+
+
+@contextlib.contextmanager
+def single_instance_lock():
+    """Yield True if this process won the run lock, False if another run holds it.
+
+    A single Walmart task can burn 3x120s, so a run can outlast the 20-minute
+    launchd interval and overlap the next one - two processes then read and write
+    `state.json` independently and the later save silently drops the earlier one's
+    task IDs, re-pushing them next poll.
+
+    `flock` needs no stale-lock policy: the kernel releases the lock when the fd
+    closes, including on SIGKILL, crash, or power loss. That deliberately avoids a
+    timestamp-based staleness check, which would be wrong here for the reason
+    documented at WALMART_WALL_CLOCK_BUFFER_SECONDS - a run straddling a macOS
+    sleep looks arbitrarily old in wall-clock terms while being perfectly alive.
+
+    The lock file is never deleted. Unlinking it would let a third process create a
+    fresh inode and lock that while the holder still owns the old one.
+    """
+    with open(LOCK_FILE, "a+", encoding="utf-8") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.seek(0)
+            holder = handle.read().strip() or "unknown"
+            # WARNING, not INFO: contention is normal, but a run wedged for hours
+            # looks identical to a normal overlap, and exit status can't say so.
+            logger.warning(f"Another assistant run (pid {holder}) holds {LOCK_FILE.name}; skipping this run.")
+            yield False
+            return
+
+        handle.seek(0)
+        handle.truncate()
+        handle.write(str(os.getpid()))
+        handle.flush()
+        yield True
 
 
 def load_seen() -> set:
@@ -933,13 +973,20 @@ if __name__ == "__main__":
     logger.info(f"Assistant run started with arguments: {sys.argv[1:]}")
 
     try:
-        failed = sync(sys.argv[1] if len(sys.argv) > 1 else TASKLIST)
-        if failed:
-            # Per-task errors no longer abort the run, so a non-zero exit is the only way
-            # launchd (which nobody watches stdout for) sees that something went wrong.
-            logger.error(f"Assistant run finished with {failed} failed task(s).")
-            sys.exit(f"{failed} task(s) failed and were left unseen; they retry next run. See logs/.")
-        logger.info("Assistant run finished successfully.")
+        with single_instance_lock() as acquired:
+            if not acquired:
+                # Exit 0: an overlapping run is expected, not a failure. Non-zero is
+                # reserved for per-task failures so that signal stays meaningful.
+                print("Another assistant run is in progress; skipping. See logs/.")
+                sys.exit(0)
+
+            failed = sync(sys.argv[1] if len(sys.argv) > 1 else TASKLIST)
+            if failed:
+                # Per-task errors no longer abort the run, so a non-zero exit is the only way
+                # launchd (which nobody watches stdout for) sees that something went wrong.
+                logger.error(f"Assistant run finished with {failed} failed task(s).")
+                sys.exit(f"{failed} task(s) failed and were left unseen; they retry next run. See logs/.")
+            logger.info("Assistant run finished successfully.")
     except SystemExit as se:
         raise se
     except Exception as exc:
