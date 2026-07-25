@@ -85,7 +85,13 @@ OBSIDIAN_TRIGGER = re.compile(
 # trigger noise ("Obsidian", "Obsidian Vault") with no real question - the question
 # then lives in notes instead. Mirrors WALMART_BARE_LEFTOVERS.
 OBSIDIAN_BARE_LEFTOVERS = {"", "vault", "notes", "note", "question", "query"}
-GOOGLE_TASKS_NOTES_MAX_CHARS = 8192  # documented Google Tasks API limit on Task.notes
+# Google Tasks caps Task.notes at 8192 UTF-16 code units, not characters and not bytes.
+# Probed against the live API: 8192 "a" and 8192 "é" (16KB of UTF-8) are both accepted,
+# 8193 "a" and 8192 emoji (8192 characters, but 16384 UTF-16 units) are both rejected with
+# "Request contains an invalid argument". Counting characters would let an answer carrying
+# astral-plane characters past the cap and into a permanent 400 - which, since the notes
+# write is load-bearing for Obsidian, re-bills the ~$0.82 claude -p call on every poll.
+GOOGLE_TASKS_NOTES_MAX_UNITS = 8192
 OBSIDIAN_ANSWER_HEADER = "\n\n--- Obsidian answer ---\n"
 OBSIDIAN_ANSWER_HEADER_BARE = "Obsidian answer:\n"
 OBSIDIAN_TRUNCATION_SUFFIX = "\n...[truncated]"
@@ -707,6 +713,23 @@ def ask_obsidian(question: str) -> str:
     return answer
 
 
+def utf16_len(text: str) -> int:
+    """Length in UTF-16 code units - the unit Google Tasks counts notes in."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def truncate_utf16(text: str, budget: int) -> str:
+    """Cut `text` down to `budget` UTF-16 code units.
+
+    Slicing the encoded bytes can land in the middle of a surrogate pair; decoding
+    with errors="ignore" drops the orphaned half rather than emitting a lone
+    surrogate, which json.dumps would happily send and the API would reject.
+    """
+    if utf16_len(text) <= budget:
+        return text
+    return text.encode("utf-16-le")[:budget * 2].decode("utf-16-le", errors="ignore")
+
+
 def build_updated_notes(
     original_notes: str,
     answer: str,
@@ -717,21 +740,22 @@ def build_updated_notes(
     themselves be the question, in the bare-title case). `header`/`header_bare`
     default to the Obsidian-answer headers; callers (e.g. the Help branch) pass
     their own to label the appended text correctly. Truncates the ANSWER, never
-    the user's original notes, to stay within Google Tasks' documented
-    8192-character notes limit."""
+    the user's original notes, to stay within Google Tasks' 8192 UTF-16 code unit
+    notes limit (see GOOGLE_TASKS_NOTES_MAX_UNITS - characters are not the unit)."""
     original = (original_notes or "").strip()
     prefix, chosen_header = (original, header) if original else ("", header_bare)
     combined = f"{prefix}{chosen_header}{answer}"
 
-    if len(combined) <= GOOGLE_TASKS_NOTES_MAX_CHARS:
+    if utf16_len(combined) <= GOOGLE_TASKS_NOTES_MAX_UNITS:
         return combined
 
-    budget = GOOGLE_TASKS_NOTES_MAX_CHARS - len(prefix) - len(chosen_header) - len(OBSIDIAN_TRUNCATION_SUFFIX)
+    budget = (GOOGLE_TASKS_NOTES_MAX_UNITS - utf16_len(prefix) - utf16_len(chosen_header)
+              - utf16_len(OBSIDIAN_TRUNCATION_SUFFIX))
     if budget <= 0:
-        logger.warning("Original notes already at/near the 8192-char Tasks limit; cannot append answer.")
-        return original[:GOOGLE_TASKS_NOTES_MAX_CHARS]
+        logger.warning("Original notes already at/near the 8192-unit Tasks limit; cannot append answer.")
+        return truncate_utf16(original, GOOGLE_TASKS_NOTES_MAX_UNITS)
 
-    return f"{prefix}{chosen_header}{answer[:budget]}{OBSIDIAN_TRUNCATION_SUFFIX}"
+    return f"{prefix}{chosen_header}{truncate_utf16(answer, budget)}{OBSIDIAN_TRUNCATION_SUFFIX}"
 
 
 def mark_task_title_done(tasklist: str, task_id: str, title: str, notes: str | None = None) -> bool:

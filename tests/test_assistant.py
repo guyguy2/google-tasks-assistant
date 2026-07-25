@@ -605,15 +605,40 @@ class TestAssistant(unittest.TestCase):
         original = "x" * 500
         answer = "y" * 9000
         result = assistant.build_updated_notes(original, answer)
-        self.assertLessEqual(len(result), assistant.GOOGLE_TASKS_NOTES_MAX_CHARS)
+        self.assertLessEqual(assistant.utf16_len(result), assistant.GOOGLE_TASKS_NOTES_MAX_UNITS)
         self.assertTrue(result.startswith(original))
         self.assertIn("[truncated]", result)
 
     def test_build_updated_notes_original_near_limit(self):
         original = "x" * 8190
         result = assistant.build_updated_notes(original, "some answer")
-        self.assertLessEqual(len(result), assistant.GOOGLE_TASKS_NOTES_MAX_CHARS)
+        self.assertLessEqual(assistant.utf16_len(result), assistant.GOOGLE_TASKS_NOTES_MAX_UNITS)
         self.mock_logger.warning.assert_called()
+
+    def test_build_updated_notes_counts_utf16_units_not_characters(self):
+        # Probed against the live API: 8192 emoji is 8192 characters but 16384 UTF-16
+        # units, and Google rejects it. Counting characters would let this through.
+        answer = "\U0001F680" * 6000
+        result = assistant.build_updated_notes("", answer)
+        self.assertLessEqual(assistant.utf16_len(result), assistant.GOOGLE_TASKS_NOTES_MAX_UNITS)
+        self.assertIn("[truncated]", result)
+        # A cut landing inside a surrogate pair must drop the orphan, not emit it
+        self.assertEqual(result, result.encode("utf-16-le", "strict").decode("utf-16-le"))
+
+    def test_build_updated_notes_leaves_multibyte_bmp_answer_intact(self):
+        # 2 bytes each in UTF-8 but 1 UTF-16 unit, so 8000 of them fit and must not
+        # be truncated on a byte count
+        answer = "é" * 8000
+        result = assistant.build_updated_notes("", answer)
+        self.assertEqual(result, assistant.OBSIDIAN_ANSWER_HEADER_BARE + answer)
+        self.assertNotIn("[truncated]", result)
+
+    def test_truncate_utf16_does_not_split_surrogate_pairs(self):
+        text = "ab\U0001F680cd"  # 6 UTF-16 units: a b <hi> <lo> c d
+        self.assertEqual(assistant.utf16_len(text), 6)
+        self.assertEqual(assistant.truncate_utf16(text, 3), "ab")
+        self.assertEqual(assistant.truncate_utf16(text, 4), "ab\U0001F680")
+        self.assertEqual(assistant.truncate_utf16(text, 99), text)
 
     @patch("subprocess.run")
     def test_mark_task_title_done_with_notes(self, mock_run):
