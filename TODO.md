@@ -19,7 +19,7 @@ Plan reference: `specs/google-tasks-personal-assistant.html`.
 - Per-task failure isolation: one bad task is logged, counted, and left unseen; the batch continues. `sync()` returns the failed count and `__main__` exits non-zero, which is the only failure signal launchd gets.
 - All `gws`/`td` subprocess calls bounded by `CLI_TIMEOUT_SECONDS`.
 - Overlapping runs prevented by an `fcntl.flock` single-instance lock (`assistant.lock`); a losing run logs a WARNING and exits 0.
-- 75 unit tests, all passing (`uv run python -m unittest tests/test_assistant.py`).
+- 76 unit tests, all passing (`uv run python -m unittest tests/test_assistant.py`).
 
 ## Open work
 
@@ -28,8 +28,6 @@ Line numbers were re-verified against `src/assistant.py` after the P1/timeout an
 work; they drift with every change, so confirm by symbol name before editing.
 
 ### P3 — quality / maintainability
-
-- [ ] **`split_items` over-splits on "and".** "mac and cheese and ham" -> `["mac","cheese","ham"]`; the hardcoded `non_split_phrases` set (`assistant.py:538`) does not scale. (AGY)
 
 - [ ] **Misc.**
   - Hardcoded absolute paths, no validation: `WALMART_SCRIPT` (`:20`), `OBSIDIAN_VAULT_DIR` (`:46`), `TASKLIST` (`:16`). Minor per CLAUDE.md's personal-script framing.
@@ -40,7 +38,6 @@ work; they drift with every change, so confirm by symbol name before editing.
 ### Testing gaps to backfill
 
 - [ ] `sync()` reauth-success-retry path (`assistant.py:237-243`) — only non-TTY failure covered.
-- [ ] `split_items` multi-"and" + trailing punctuation.
 - [ ] Non-auth `gws` error handling in `sync()`.
 
 ### Future enhancements
@@ -49,6 +46,7 @@ work; they drift with every change, so confirm by symbol name before editing.
 
 ## Completed
 
+- [x] **`split_items` over-splits on "and".** The conjunction split now runs inside every comma/semicolon part, which fixes the more common bug found on the way: "milk, bread and eggs" used to yield 2 items ("milk", "bread and eggs") while the Oxford-comma form worked. Compound names are masked to sentinels before the split and restored after, so they survive anywhere in the string instead of only as the entire string ("mac and cheese and ham" -> 2 items). The list shrank from 13 literals to 8 `(left, right)` halves, with each entry now covering both the "and" and "&" spelling. Trailing `!`/`?` are stripped from items. Residual (unlisted compounds like "fish and chips" still split) documented in CLAUDE.md's Gotchas.
 - [x] **DRY: dead + duplicated Todoist code.** `find_todoist_task()` deleted; a `None` `todoist_cache` in `send_to_todoist()` now means "no existing task known" rather than triggering a per-task `td task list` lookup, which is what the pre-fetch cache exists to avoid. `_get_error_reason` / `_parse_error_message` kept as names (6 call sites) but now share one `_error_payload()` JSON extractor.
 - [x] **No lock file / concurrent runs.** `__main__` wraps `sync()` in `single_instance_lock()` — `fcntl.flock(LOCK_EX|LOCK_NB)` on a gitignored `assistant.lock`. Losing the race logs a WARNING with the holder's pid and exits 0 (an overlap is expected; non-zero stays reserved for per-task failures). No stale-lock policy is needed or wanted: the kernel releases a `flock` when the fd closes, including on SIGKILL and power loss, so a timestamp check would only add the `WALMART_WALL_CLOCK_BUFFER_SECONDS` sleep-clock bug back in. The lock file is never unlinked. Verified live (normal run + a held-lock run that skipped cleanly).
 - [x] **Trigger false positives.** Walmart and Obsidian triggers are anchored to intent-shaped phrasings instead of bare substrings, so "Read Walmart earnings report" / "Call Walmart" / "buy obsidian polish stone" now go to Todoist. `extract_obsidian_question()` strips a leading trigger only, so "what's in my obsidian vault about taxes" reaches `claude -p` intact. Routing moved into one `classify_route()` helper shared by the loop and the prefetch filter. Added a `Todoist:` escape prefix (stripped from the created task) for titles the anchors can't disambiguate. Dropped form: bare "pretzels Walmart" (trailing "walmart" now needs on/at/from).

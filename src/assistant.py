@@ -45,6 +45,31 @@ WALMART_TRIGGER = re.compile(
 # noise (e.g. "Walmart.", "Walmart Cart") with no actual item in it - in that
 # case the real item list lives in the task's notes/details instead.
 WALMART_BARE_LEFTOVERS = {"walmart", "cart", "walmart cart"}
+# "and"/"&" separates items ("milk and bread"), so it is a split point everywhere -
+# including inside a comma part, since "milk, bread and eggs" is normal phone typing.
+WALMART_CONJUNCTION = r"\s+(?:and|&)\s+"
+# Product names that contain a conjunction. Stored as halves rather than literals so one
+# entry covers both the "and" and "&" spellings; they are masked out before the split, so
+# "mac and cheese and ham" yields two items instead of three.
+WALMART_NON_SPLIT_PHRASES = (
+    ("peanut butter", "jelly"),
+    ("strawberries", "cream"),
+    ("cookies", "cream"),
+    ("peaches", "cream"),
+    ("salt", "vinegar"),
+    ("sweet", "sour"),
+    ("mac", "cheese"),
+    ("pb", "j"),
+)
+# Longest first: `re` alternation is leftmost-first, not longest-match, so a phrase that
+# prefixes another would otherwise shadow it.
+WALMART_NON_SPLIT_PATTERN = re.compile(
+    r"\b(?:{})\b".format("|".join(
+        f"{re.escape(left)}{WALMART_CONJUNCTION}{re.escape(right)}"
+        for left, right in sorted(WALMART_NON_SPLIT_PHRASES, key=lambda p: -len(p[0] + p[1]))
+    )),
+    re.IGNORECASE,
+)
 
 OBSIDIAN_VAULT_DIR = "~/Google Drive/My Drive/ObsidianVault"
 OBSIDIAN_TIMEOUT_SECONDS = 240  # ~10x the observed ~23s baseline; single attempt, no retry loop
@@ -527,6 +552,25 @@ def extract_obsidian_question(title: str) -> str:
     stripped = re.sub(r"^\s*(?:ask\s+)?obsidian\b", "", item, flags=re.IGNORECASE)
     return re.sub(r"\s+", " ", stripped).strip(" ?.:-,")
 
+def _split_on_conjunctions(text: str) -> list[str]:
+    """Split on "and"/"&", leaving the WALMART_NON_SPLIT_PHRASES compounds intact.
+
+    Masks each known compound to a sentinel, splits, then restores - so the compound
+    is invisible to the split no matter where it sits in the string.
+    """
+    kept: list[str] = []
+
+    def hide(match: re.Match) -> str:
+        kept.append(match.group(0))
+        return f"\x00{len(kept) - 1}\x00"
+
+    masked = WALMART_NON_SPLIT_PATTERN.sub(hide, text)
+    return [
+        re.sub(r"\x00(\d+)\x00", lambda m: kept[int(m.group(1))], piece)
+        for piece in re.split(WALMART_CONJUNCTION, masked, flags=re.IGNORECASE)
+    ]
+
+
 def split_items(item_str: str) -> list[str]:
     """Splits a query string containing multiple items by newlines, commas, semicolons, or conjunctions."""
     if "\n" in item_str:
@@ -542,39 +586,18 @@ def split_items(item_str: str) -> list[str]:
     elif "," in item_str:
         parts = item_str.split(",")
     else:
-        lower_str = item_str.lower().strip()
-        non_split_phrases = {
-            "mac and cheese",
-            "cookies and cream",
-            "peanut butter and jelly",
-            "pb and j",
-            "salt and vinegar",
-            "sweet and sour",
-            "strawberries and cream",
-            "peaches and cream",
-            "peaches & cream",
-            "mac & cheese",
-            "cookies & cream",
-            "salt & vinegar",
-            "sweet & sour"
-        }
-        if lower_str in non_split_phrases:
-            return [item_str.strip()]
-            
-        match = re.search(r"\s+(?:and|&)\s+", item_str, re.IGNORECASE)
-        if match:
-            parts = re.split(r"\s+(?:and|&)\s+", item_str, flags=re.IGNORECASE)
-        else:
-            parts = [item_str]
+        parts = [item_str]
 
     items = []
     for part in parts:
-        clean_part = part.strip()
-        clean_part = re.sub(r"^(?:and|or|&)\s+", "", clean_part, flags=re.IGNORECASE)
-        clean_part = clean_part.strip(" :-.,")
-        if clean_part:
-            items.append(clean_part)
-            
+        for piece in _split_on_conjunctions(part):
+            clean_part = piece.strip()
+            # "or" is not a split point, so a leading one still has to be trimmed here
+            clean_part = re.sub(r"^(?:and|or|&)\s+", "", clean_part, flags=re.IGNORECASE)
+            clean_part = clean_part.strip(" :-.,!?")
+            if clean_part:
+                items.append(clean_part)
+
     return items
 
 

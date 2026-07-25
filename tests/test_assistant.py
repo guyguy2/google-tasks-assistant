@@ -476,6 +476,32 @@ class TestAssistant(unittest.TestCase):
             with self.subTest(query=query):
                 self.assertEqual(assistant.split_items(query), expected)
 
+    def test_split_items_conjunctions_inside_comma_parts(self):
+        cases = [
+            # Non-Oxford form: the conjunction has to be split inside a comma part too
+            ("milk, bread and eggs", ["milk", "bread", "eggs"]),
+            ("milk, bread, and eggs", ["milk", "bread", "eggs"]),
+            ("milk; bread and eggs", ["milk", "bread", "eggs"]),
+            # A compound survives the split wherever it sits, not just as the whole string
+            ("mac and cheese and ham", ["mac and cheese", "ham"]),
+            ("ham and mac and cheese", ["ham", "mac and cheese"]),
+            ("mac & cheese and ham", ["mac & cheese", "ham"]),
+            # One entry covers both spellings, so the "&" twins come free
+            ("peanut butter & jelly", ["peanut butter & jelly"]),
+            ("strawberries & cream", ["strawberries & cream"]),
+            ("sweet and sour sauce and rice", ["sweet and sour sauce", "rice"]),
+            # Trailing punctuation
+            ("milk and bread.", ["milk", "bread"]),
+            ("milk, bread and eggs!", ["milk", "bread", "eggs"]),
+            # "or" is not a split point
+            ("bread or rolls", ["bread or rolls"]),
+            # Compounds are matched on word boundaries, not substrings
+            ("cheeseburger and fries", ["cheeseburger", "fries"]),
+        ]
+        for query, expected in cases:
+            with self.subTest(query=query):
+                self.assertEqual(assistant.split_items(query), expected)
+
     def test_extract_obsidian_question(self):
         cases = [
             ("Obsidian: what folders are in my vault?", "what folders are in my vault?"),
