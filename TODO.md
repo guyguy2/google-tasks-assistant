@@ -24,20 +24,19 @@ Plan reference: `specs/google-tasks-personal-assistant.html`.
 ## Open work
 
 Collated from a 3-agent review (Claude, Grok, AGY) of `src/assistant.py` + `tests/test_assistant.py`.
-Line numbers were re-verified against `src/assistant.py` after the P1/timeout and trigger-anchoring
-work; they drift with every change, so confirm by symbol name before editing.
+Items reference symbol names only — line numbers drifted with every change and were dropped.
 
 ### P3 — quality / maintainability
 
 - [ ] **Misc.**
-  - Hardcoded absolute paths, no validation: `WALMART_SCRIPT` (`:20`), `OBSIDIAN_VAULT_DIR` (`:46`), `TASKLIST` (`:16`). Minor per CLAUDE.md's personal-script framing.
+  - Hardcoded absolute paths, no validation: `WALMART_SCRIPT`, `OBSIDIAN_VAULT_DIR`, `TASKLIST`. Minor per CLAUDE.md's personal-script framing.
   - PII (shopping items, vault questions) logged plaintext at INFO into unrotated per-day logs (`logs/`); no retention policy. (Claude)
-  - Redundant post-loop `save_seen()` (`assistant.py:855`) — already called inside the loop (`:852`). (AGY)
+  - Redundant post-loop `save_seen()` in `sync()` — already called inside the loop after every successful push. (AGY)
   - No `--check-deps` diagnostic for silent launchd/OAuth failures flagged in CLAUDE.md. (AGY)
 
 ### Testing gaps to backfill
 
-- [ ] `sync()` reauth-success-retry path (`assistant.py:237-243`) — only non-TTY failure covered.
+- [ ] `fetch_tasks()` reauth-success-retry path (the `gws auth login --services tasks` branch) — only the non-TTY failure is covered.
 - [ ] Non-auth `gws` error handling in `sync()`.
 
 ### Future enhancements
@@ -59,7 +58,7 @@ work; they drift with every change, so confirm by symbol name before editing.
 - [x] **Timestamped logging.** Implement daily logging under the project root's `logs/` directory (e.g. `logs/YYYY-MM-DD.log`) using Python's standard `logging` module.
 - [x] **TTY checks for Auth Prompts.** Check `sys.stdout.isatty()` before running interactive commands (like GWS auth login retries) to prevent silent hangs in background execution.
 - [x] **Unit Tests.** Implement a comprehensive unit test suite in `tests/test_assistant.py` with mock-based validation of GWS tasks, Todoist syncing, and Walmart routing.
-- [x] **`state.json` pruning**: Seen Google Task IDs older than 30 days are pruned on load; the legacy list format is migrated to `{taskId: dateAdded}` (`assistant.py:98-116`).
+- [x] **`state.json` pruning**: Seen Google Task IDs older than 30 days are pruned on load; the legacy list format is migrated to `{taskId: dateAdded}` (see `load_seen()`).
 
 ## Known limitations (accepted, KISS)
 

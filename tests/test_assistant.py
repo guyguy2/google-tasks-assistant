@@ -486,6 +486,9 @@ class TestAssistant(unittest.TestCase):
             ("mac and cheese and ham", ["mac and cheese", "ham"]),
             ("ham and mac and cheese", ["ham", "mac and cheese"]),
             ("mac & cheese and ham", ["mac & cheese", "ham"]),
+            # Several compounds in one string: each sentinel must restore to its own phrase
+            ("mac and cheese and peanut butter and jelly and ham",
+             ["mac and cheese", "peanut butter and jelly", "ham"]),
             # One entry covers both spellings, so the "&" twins come free
             ("peanut butter & jelly", ["peanut butter & jelly"]),
             ("strawberries & cream", ["strawberries & cream"]),
