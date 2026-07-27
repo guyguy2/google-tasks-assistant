@@ -74,6 +74,9 @@ WALMART_NON_SPLIT_PATTERN = re.compile(
 OBSIDIAN_VAULT_DIR = "~/Google Drive/My Drive/ObsidianVault"
 OBSIDIAN_TIMEOUT_SECONDS = 240  # ~10x the observed ~23s baseline; single attempt, no retry loop
 OBSIDIAN_MAX_BUDGET_USD = 2.00  # ~2.4x the observed ~$0.82 baseline; passed to `claude -p --max-budget-usd`
+# Pinned so the model can't drift with the user's global ~/.claude/settings.json (which is "opus":
+# a 2-token reply there measured $0.117, i.e. every vault Q&A paid Opus rates for session bootstrap).
+OBSIDIAN_MODEL = "sonnet"
 # Leading trigger word, or an explicit "obsidian vault"/"obsidian notes" reference anywhere.
 # A bare "obsidian" substring would bill a `claude -p` call for "buy obsidian polish stone".
 OBSIDIAN_TRIGGER = re.compile(
@@ -137,13 +140,18 @@ def setup_logging() -> None:
     logger.setLevel(logging.INFO)
 
     if not logger.handlers:
-        file_handler = logging.FileHandler(log_file, encoding="utf-8")
         formatter = logging.Formatter(
             fmt="%(asctime)s - %(levelname)s - %(message)s",
             datefmt="%Y-%m-%d %H:%M:%S"
         )
+
+        file_handler = logging.FileHandler(log_file, encoding="utf-8")
         file_handler.setFormatter(formatter)
         logger.addHandler(file_handler)
+
+        console_handler = logging.StreamHandler(sys.stderr)
+        console_handler.setFormatter(formatter)
+        logger.addHandler(console_handler)
 
 
 @contextlib.contextmanager
@@ -673,6 +681,7 @@ def ask_obsidian(question: str) -> str:
 
     argv = [
         "claude", "-p", question,
+        "--model", OBSIDIAN_MODEL,
         "--tools", "Read,Glob,Grep",
         "--permission-mode", "dontAsk",
         "--add-dir", OBSIDIAN_VAULT_DIR,

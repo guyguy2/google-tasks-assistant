@@ -536,6 +536,8 @@ class TestAssistant(unittest.TestCase):
         args, kwargs = mock_run.call_args
         argv = args[0]
         self.assertEqual(argv[:3], ["claude", "-p", "What folders are in my vault?"])
+        self.assertIn("--model", argv)
+        self.assertIn(assistant.OBSIDIAN_MODEL, argv)
         self.assertIn("--tools", argv)
         self.assertIn("Read,Glob,Grep", argv)
         self.assertIn("--permission-mode", argv)
