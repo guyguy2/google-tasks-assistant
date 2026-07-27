@@ -21,6 +21,9 @@ TASKLIST = "@default"  # "My Tasks" list ID
 # Every `gws`/`td` call gets this; a hung CLI would otherwise block the whole run
 # with no launchd recovery. Walmart and Obsidian have their own, longer budgets.
 CLI_TIMEOUT_SECONDS = 60
+# 100 pages x maxResults 100 = 10k tasks, far past any real list. A bound so a
+# `nextPageToken` that never clears cannot spin the poll forever (each page is its
+# own `gws` call, so an unbounded loop burns CLI_TIMEOUT_SECONDS per iteration).
 MAX_PAGES = 100
 WALMART_SCRIPT = "~/dev/automation/claude-chrome-walmart/walmart_cart.applescript"
 WALMART_TIMEOUT_SECONDS = 120

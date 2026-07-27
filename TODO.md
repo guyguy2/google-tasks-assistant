@@ -23,7 +23,7 @@ Plan reference: `specs/google-tasks-personal-assistant.html`.
 - `fetch_tasks()` paginates (`maxResults` + `nextPageToken` loop), so the incomplete list is read in full.
 - All `state.json` writes are atomic (temp file in the same directory + `os.replace()`), on both the save
   and the prune path.
-- 92 unit tests, all passing (`uv run python -m unittest tests/test_assistant.py`).
+- 93 unit tests, all passing (`uv run python -m unittest tests/test_assistant.py`).
 
 ## Open work
 
@@ -42,7 +42,9 @@ line numbers drifted with every change and were dropped.
   API/CLI accepts `status` alongside title/notes in one patch), or stop pruning IDs for tasks that can
   still come back incomplete. **This is a product decision, not a mechanical fix:** completing the task
   removes it from the phone's list entirely, which contradicts CLAUDE.md's deliberate "source task visibly
-  shows it was processed" `" DONE"` rename. Pick the prune-side fix to keep the visible-DONE behavior.
+  shows it was processed" `" DONE"` rename. Pick the prune-side fix to keep the visible-DONE behavior —
+  and note the one argument for the completed-side fix ("the incomplete list stops growing, so pagination
+  matters less") died with the pagination fix below: the list is now read in full however long it gets.
 - [ ] **Todoist pre-fetch failure silently degrades into duplicate creation.**
   `fetch_todoist_tasks()` catches broad `Exception` and returns `{}`. Every Todoist-routed task in that
   run then takes the "no existing task" branch in `send_to_todoist()` and creates a new task even when one

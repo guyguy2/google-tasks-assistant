@@ -338,6 +338,34 @@ class TestAssistant(unittest.TestCase):
         self.assertEqual(login_cmd[:4], ["gws", "auth", "login", "--services"])
 
     @patch("subprocess.run")
+    @patch("sys.stdout.isatty")
+    def test_fetch_tasks_reauth_mid_pagination_resumes_same_page(self, mock_isatty, mock_run):
+        # A token expiring between pages must resume at the same pageToken: restarting
+        # would re-read page 1, and dropping the token would lose every later page.
+        import subprocess
+        mock_isatty.return_value = True
+
+        page1 = MagicMock(stdout=json.dumps({
+            "items": [{"id": "t1", "title": "Task 1"}],
+            "nextPageToken": "page2_token",
+        }))
+        err_json = json.dumps({"error": {"reason": "authError", "message": "Token expired"}})
+        auth_err = subprocess.CalledProcessError(1, "gws tasks list", output=err_json)
+        login_res = MagicMock(returncode=0)
+        page2 = MagicMock(stdout=json.dumps({"items": [{"id": "t2", "title": "Task 2"}]}))
+
+        mock_run.side_effect = [page1, auth_err, login_res, page2]
+
+        tasks = assistant.fetch_tasks("test_list")
+
+        self.assertEqual([t["id"] for t in tasks], ["t1", "t2"])
+        # The failed page-2 call and its post-login retry both carry page 1's token
+        failed_params = json.loads(mock_run.call_args_list[1][0][0][5])
+        retry_params = json.loads(mock_run.call_args_list[3][0][0][5])
+        self.assertEqual(failed_params["pageToken"], "page2_token")
+        self.assertEqual(retry_params["pageToken"], "page2_token")
+
+    @patch("subprocess.run")
     def test_send_to_todoist_no_cache_creates(self, mock_run):
         # A None cache means "no existing task known" - it must not fall back to a
         # per-task `td task list` lookup
