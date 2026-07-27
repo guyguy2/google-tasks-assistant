@@ -170,6 +170,71 @@ class TestAssistant(unittest.TestCase):
         self.mock_logger.error.assert_called_with("Authentication required, but running in a non-interactive shell (no TTY). Cannot prompt for login.")
 
     @patch("subprocess.run")
+    def test_fetch_tasks_single_page(self, mock_run):
+        mock_result = MagicMock()
+        mock_result.stdout = json.dumps({"items": [{"id": "t1", "title": "Task 1"}]})
+        mock_run.return_value = mock_result
+
+        tasks = assistant.fetch_tasks("test_list")
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0]["id"], "t1")
+        mock_run.assert_called_once()
+        params_arg = json.loads(mock_run.call_args[0][0][5])
+        self.assertEqual(params_arg["tasklist"], "test_list")
+        self.assertEqual(params_arg["maxResults"], 100)
+        self.assertNotIn("pageToken", params_arg)
+
+    @patch("subprocess.run")
+    def test_fetch_tasks_two_pages(self, mock_run):
+        res1 = MagicMock()
+        res1.stdout = json.dumps({
+            "items": [{"id": "t1", "title": "Task 1"}],
+            "nextPageToken": "page2_token"
+        })
+        res2 = MagicMock()
+        res2.stdout = json.dumps({
+            "items": [{"id": "t2", "title": "Task 2"}]
+        })
+        mock_run.side_effect = [res1, res2]
+
+        tasks = assistant.fetch_tasks("test_list")
+        self.assertEqual(len(tasks), 2)
+        self.assertEqual(tasks[0]["id"], "t1")
+        self.assertEqual(tasks[1]["id"], "t2")
+        self.assertEqual(mock_run.call_count, 2)
+
+        params_call1 = json.loads(mock_run.call_args_list[0][0][0][5])
+        self.assertEqual(params_call1["tasklist"], "test_list")
+        self.assertEqual(params_call1["maxResults"], 100)
+        self.assertNotIn("pageToken", params_call1)
+
+        params_call2 = json.loads(mock_run.call_args_list[1][0][0][5])
+        self.assertEqual(params_call2["tasklist"], "test_list")
+        self.assertEqual(params_call2["maxResults"], 100)
+        self.assertEqual(params_call2["pageToken"], "page2_token")
+
+    @patch("subprocess.run")
+    @patch("sys.stdout.isatty")
+    def test_fetch_tasks_auth_recovery_interactive(self, mock_isatty, mock_run):
+        import subprocess
+        mock_isatty.return_value = True
+
+        err_json = json.dumps({"error": {"reason": "authError", "message": "Token expired"}})
+        auth_err = subprocess.CalledProcessError(1, "gws tasks list", output=err_json)
+        login_res = MagicMock(returncode=0)
+        success_res = MagicMock(stdout=json.dumps({"items": [{"id": "t1", "title": "Task 1"}]}))
+
+        mock_run.side_effect = [auth_err, login_res, success_res]
+
+        tasks = assistant.fetch_tasks("test_list")
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0]["id"], "t1")
+        self.assertEqual(mock_run.call_count, 3)
+
+        login_cmd = mock_run.call_args_list[1][0][0]
+        self.assertEqual(login_cmd[:4], ["gws", "auth", "login", "--services"])
+
+    @patch("subprocess.run")
     def test_send_to_todoist_no_cache_creates(self, mock_run):
         # A None cache means "no existing task known" - it must not fall back to a
         # per-task `td task list` lookup

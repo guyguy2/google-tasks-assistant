@@ -20,6 +20,7 @@ TASKLIST = "@default"  # "My Tasks" list ID
 # Every `gws`/`td` call gets this; a hung CLI would otherwise block the whole run
 # with no launchd recovery. Walmart and Obsidian have their own, longer budgets.
 CLI_TIMEOUT_SECONDS = 60
+MAX_PAGES = 100
 WALMART_SCRIPT = "~/dev/automation/claude-chrome-walmart/walmart_cart.applescript"
 WALMART_TIMEOUT_SECONDS = 120
 # subprocess's `timeout` uses a monotonic clock, which pauses across macOS sleep -
@@ -301,10 +302,9 @@ def _parse_error_message(e: subprocess.CalledProcessError) -> str:
     return _error_payload(e).get("message") or (e.stderr or e.stdout or str(e)).strip()
 
 
-def fetch_tasks(tasklist: str = TASKLIST) -> list[dict]:
-    params = {"tasklist": tasklist, "showCompleted": False}
+def _fetch_tasks_page(params: dict) -> subprocess.CompletedProcess:
     try:
-        result = _gws_tasks_list(params)
+        return _gws_tasks_list(params)
     except subprocess.CalledProcessError as e:
         reason = _get_error_reason(e)
         error_msg = _parse_error_message(e)
@@ -340,7 +340,7 @@ def fetch_tasks(tasklist: str = TASKLIST) -> list[dict]:
 
             try:
                 logger.info("Retrying Google Tasks fetch after successful re-auth...")
-                result = _gws_tasks_list(params)
+                return _gws_tasks_list(params)
             except subprocess.CalledProcessError as err:
                 err_msg = _parse_error_message(err)
                 logger.error(f"Failed to fetch tasks after re-auth: {err_msg}")
@@ -349,13 +349,34 @@ def fetch_tasks(tasklist: str = TASKLIST) -> list[dict]:
             logger.error(f"Fatal GWS tasks list error: {error_msg}")
             sys.exit(f"Error: {error_msg}")
 
-    try:
-        items = json.loads(result.stdout).get("items", [])
-        logger.info(f"Retrieved {len(items)} task(s) from Google Tasks.")
-        return items
-    except json.JSONDecodeError as je:
-        logger.error(f"Failed to parse JSON response from gws tasks: {je}")
-        sys.exit(f"Error parsing task list JSON: {je}")
+
+def fetch_tasks(tasklist: str = TASKLIST) -> list[dict]:
+    params = {"tasklist": tasklist, "showCompleted": False, "maxResults": 100}
+    all_items = []
+    page_count = 0
+
+    while page_count < MAX_PAGES:
+        page_count += 1
+        result = _fetch_tasks_page(params)
+
+        try:
+            data = json.loads(result.stdout)
+        except json.JSONDecodeError as je:
+            logger.error(f"Failed to parse JSON response from gws tasks: {je}")
+            sys.exit(f"Error parsing task list JSON: {je}")
+
+        items = data.get("items", [])
+        all_items.extend(items)
+
+        next_page_token = data.get("nextPageToken")
+        if not next_page_token:
+            break
+        params["pageToken"] = next_page_token
+    else:
+        logger.warning(f"Reached maximum page limit ({MAX_PAGES}) while fetching tasks.")
+
+    logger.info(f"Retrieved {len(all_items)} task(s) from Google Tasks across {page_count} page(s).")
+    return all_items
 
 
 def fetch_todoist_tasks() -> dict[str, dict]:
