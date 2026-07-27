@@ -25,6 +25,38 @@ Plan reference: `specs/google-tasks-personal-assistant.html`.
   and the prune path.
 - 93 unit tests, all passing (`uv run python -m unittest tests/test_assistant.py`).
 
+## Next session — start here
+
+**One decision is blocking:** the prune/completion P1 below. Everything else can proceed without it.
+Recommended answer is the prune-side fix (keeps the visible `" DONE"` rename on the phone), but it is
+the user's call and the item is untouched until they make it.
+
+Suggested next batch, in value order. The first three touch disjoint functions and can run in parallel
+the same way this batch did (one git worktree each, cherry-picked onto `main`, no conflicts):
+
+1. **Todoist prefetch → duplicates** (P1, `fetch_todoist_tasks` / `send_to_todoist`) — plus the untested
+   degrade path in the same pass, since it is the same branch.
+2. **Obsidian answer sidecar** (P1, `ask_obsidian` / `sync`) — the only item that saves real money.
+   Note it edits the `sync()` loop, so land it *before* the `sync()`-refactor P3, not after.
+3. **Walmart bare title with no notes** (P2, `sync` walmart branch) — small, self-contained, mirrors the
+   Obsidian empty-question path that already exists.
+
+Then the cheap cluster, all small and independent: missing `tid` guard, the `save_seen()`-outside-`try`
+fix plus dropping the redundant post-loop call (same few lines), and the unconditional `--due`.
+The remaining test gaps are a good filler batch — `single_instance_lock()` has zero coverage today.
+
+### Notes from the last session
+
+- Delegation via git worktrees worked cleanly: three branches, one commit each, cherry-picked onto `main`
+  with zero conflicts even though all three appended to `tests/test_assistant.py`. Worth repeating.
+- Two defects survived the workers and were caught in review, so **read the diffs, do not trust green
+  tests**: the atomic-write fix left `load_seen()`'s prune write-back on plain `write_text()`, and the
+  pagination fix shipped with no test behind its resume-at-the-same-`pageToken` claim.
+- `gws ... --dry-run` prints the exact method, URL, and query params without hitting the API. That is how
+  `maxResults`/`pageToken` forwarding was confirmed; use it before trusting any mock-only CLI change.
+- The live "My Tasks" list was empty at the end of the session, so pagination has **not** been exercised
+  against real multi-page data — only mocks plus the verified `--dry-run` request shape.
+
 ## Open work
 
 Collated from a second 3-agent review (Claude, Grok, AGY) of `src/assistant.py` + `tests/test_assistant.py`,
@@ -33,7 +65,7 @@ line numbers drifted with every change and were dropped.
 
 ### P1 — correctness / money / data loss
 
-- [ ] **Processed tasks are never actually completed, so the 30-day prune re-runs them.**
+- [ ] **[BLOCKED ON A DECISION] Processed tasks are never actually completed, so the 30-day prune re-runs them.**
   `mark_task_title_done()` patches only `title` (appends `" DONE"`); it never sets `status: "completed"`.
   The task therefore stays in the `showCompleted: false` result set forever, while `load_seen()` drops its
   ID after 30 days — so on day 31 the same task is processed a second time: the cart is re-driven, an
@@ -101,6 +133,7 @@ line numbers drifted with every change and were dropped.
   effects, logging, and printing is what let the mark-done-`False` handling drift between routes.
   Fix: one small `_handle_<route>(task)` helper per route returning `(notes_or_None, handled_ok)`, called
   from the same loop — same module, no new files (the module split stays rejected).
+
 ### Testing gaps to backfill
 
 - [ ] Non-auth `gws` error handling in `fetch_tasks()`/`sync()` (asserts the log + `sys.exit` message).
