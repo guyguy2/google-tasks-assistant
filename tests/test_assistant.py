@@ -106,6 +106,90 @@ class TestAssistant(unittest.TestCase):
             }
         })
 
+    def test_normalize_seen_list_to_dict(self):
+        today_str = date.today().isoformat()
+        self.assertEqual(
+            assistant._normalize_seen(["task1", "task2"]),
+            {"task1": today_str, "task2": today_str},
+        )
+
+    def test_normalize_seen_dict_passthrough(self):
+        raw = {"task1": "2026-01-15", "task2": "2026-02-01"}
+        self.assertEqual(assistant._normalize_seen(raw), raw)
+
+    def test_normalize_seen_invalid_returns_empty(self):
+        self.assertEqual(assistant._normalize_seen(None), {})
+        self.assertEqual(assistant._normalize_seen("not-a-container"), {})
+        self.assertEqual(assistant._normalize_seen(42), {})
+
+    def test_save_seen_preserves_existing_dates(self):
+        # save_seen must keep original dateAdded for IDs already on disk
+        old_date = "2026-06-01"
+        self.state_file_path.write_text(json.dumps({
+            "seen": {"task1": old_date}
+        }))
+        assistant.save_seen({"task1", "task2"})
+        data = json.loads(self.state_file_path.read_text())
+        today_str = date.today().isoformat()
+        self.assertEqual(data["seen"]["task1"], old_date)
+        self.assertEqual(data["seen"]["task2"], today_str)
+
+    def test_save_seen_uses_atomic_replace(self):
+        # Writes go to a same-dir temp file, then os.replace onto state.json
+        import os as os_mod
+
+        replace_calls = []
+        real_replace = os_mod.replace
+
+        def tracking_replace(src, dst):
+            replace_calls.append((Path(src), Path(dst)))
+            return real_replace(src, dst)
+
+        with patch("assistant.os.replace", side_effect=tracking_replace) as mock_replace:
+            assistant.save_seen({"task1"})
+
+        mock_replace.assert_called_once()
+        src, dst = replace_calls[0]
+        self.assertEqual(dst, self.state_file_path)
+        self.assertEqual(src.parent, self.state_file_path.parent)
+        self.assertNotEqual(src, self.state_file_path)
+        # Final state is valid JSON (not a partial write to state.json)
+        data = json.loads(self.state_file_path.read_text())
+        today_str = date.today().isoformat()
+        self.assertEqual(data, {"seen": {"task1": today_str}})
+
+    def test_save_seen_leaves_existing_state_when_replace_fails(self):
+        # A failed atomic publish must not truncate or corrupt the prior state.json
+        today_str = date.today().isoformat()
+        original = {"seen": {"task1": today_str}}
+        self.state_file_path.write_text(json.dumps(original, indent=2))
+        original_text = self.state_file_path.read_text()
+
+        with patch("assistant.os.replace", side_effect=OSError("simulated disk failure")):
+            with self.assertRaises(OSError):
+                assistant.save_seen({"task1", "task2"})
+
+        self.assertEqual(self.state_file_path.read_text(), original_text)
+        self.assertEqual(json.loads(self.state_file_path.read_text()), original)
+        # Temp file from the failed write must be cleaned up
+        leftover_tmps = list(self.state_file_path.parent.glob(".state.*.tmp"))
+        self.assertEqual(leftover_tmps, [])
+        self.mock_logger.error.assert_called()
+
+    def test_save_seen_leaves_existing_state_when_temp_write_fails(self):
+        today_str = date.today().isoformat()
+        original = {"seen": {"task1": today_str}}
+        self.state_file_path.write_text(json.dumps(original, indent=2))
+        original_text = self.state_file_path.read_text()
+
+        with patch("assistant.os.fdopen", side_effect=OSError("simulated write failure")):
+            with self.assertRaises(OSError):
+                assistant.save_seen({"task2"})
+
+        self.assertEqual(self.state_file_path.read_text(), original_text)
+        leftover_tmps = list(self.state_file_path.parent.glob(".state.*.tmp"))
+        self.assertEqual(leftover_tmps, [])
+
     def test_get_error_reason(self):
         # Create a mock CompletedProcess/CalledProcessError
         import subprocess

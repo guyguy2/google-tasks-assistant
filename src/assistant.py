@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import date
 from pathlib import Path
@@ -192,22 +193,31 @@ def single_instance_lock():
         yield True
 
 
+def _normalize_seen(raw) -> dict:
+    """Normalize the `seen` field to `{taskId: dateAdded}` dict form.
+
+    Accepts the current dict shape or the legacy list of task IDs (migrated with
+    today's date). Anything else becomes an empty dict.
+    """
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, list):
+        today_str = date.today().isoformat()
+        return {tid: today_str for tid in raw}
+    return {}
+
+
 def load_seen() -> set:
     if STATE_FILE.exists():
         try:
             data = json.loads(STATE_FILE.read_text())
-            raw_seen = data.get("seen", {})
-            
-            # Backward compatibility: support list format
-            if isinstance(raw_seen, list):
-                today_str = date.today().isoformat()
-                raw_seen = {tid: today_str for tid in raw_seen}
-            
+            raw_seen = _normalize_seen(data.get("seen", {}))
+
             # Prune entries older than 30 days
             today = date.today()
             pruned_seen = {}
             seen_set = set()
-            
+
             for tid, date_str in raw_seen.items():
                 try:
                     added_date = date.fromisoformat(date_str)
@@ -218,12 +228,12 @@ def load_seen() -> set:
                     # If date format is invalid, keep it (defaulting to today's date)
                     pruned_seen[tid] = today.isoformat()
                     seen_set.add(tid)
-            
+
             # If any tasks were pruned, or we migrated from a list format, save it
             if len(pruned_seen) < len(raw_seen) or isinstance(data.get("seen"), list):
                 STATE_FILE.write_text(json.dumps({"seen": pruned_seen}, indent=2))
                 logger.info(f"Pruned/Migrated seen tasks in {STATE_FILE.name}")
-                
+
             logger.info(f"Loaded {len(seen_set)} seen task ID(s) from {STATE_FILE.name}")
             return seen_set
         except Exception as e:
@@ -240,12 +250,7 @@ def save_seen(seen: set) -> None:
         if STATE_FILE.exists():
             try:
                 data = json.loads(STATE_FILE.read_text())
-                raw = data.get("seen", {})
-                if isinstance(raw, dict):
-                    existing_seen = raw
-                elif isinstance(raw, list):
-                    today_str = date.today().isoformat()
-                    existing_seen = {tid: today_str for tid in raw}
+                existing_seen = _normalize_seen(data.get("seen", {}))
             except Exception:
                 pass
 
@@ -256,7 +261,27 @@ def save_seen(seen: set) -> None:
 
         # Sort keys to keep state.json deterministic and readable
         sorted_seen = {k: new_seen[k] for k in sorted(new_seen.keys())}
-        STATE_FILE.write_text(json.dumps({"seen": sorted_seen}, indent=2))
+        content = json.dumps({"seen": sorted_seen}, indent=2)
+
+        # Atomic replace within the same directory so a crash mid-write cannot
+        # leave state.json truncated (which load_seen would treat as empty).
+        tmp_fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{STATE_FILE.stem}.",
+            suffix=".tmp",
+            dir=STATE_FILE.parent,
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as tmp_file:
+                tmp_file.write(content)
+            os.replace(tmp_path, STATE_FILE)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
         logger.info(f"Saved {len(seen)} seen task ID(s) to {STATE_FILE.name}")
     except Exception as e:
         logger.error(f"Failed to write state file {STATE_FILE.name}: {e}")
