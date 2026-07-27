@@ -658,7 +658,15 @@ def add_to_cart(items: list[str]) -> None:
             continue
 
         match = WALMART_RESULT_PATTERN.search(result.stdout or "")
-        if match and match.group(1) != match.group(2):
+        if not match:
+            logger.warning(
+                f"Walmart cart AppleScript output didn't match the expected result pattern; "
+                f"treating as failure. stdout={result.stdout!r} "
+                f"(attempt {attempt}/{WALMART_MAX_ATTEMPTS})."
+            )
+            continue
+
+        if match.group(1) != match.group(2):
             logger.warning(
                 f"Walmart cart partial failure: {match.group(0)} "
                 f"(attempt {attempt}/{WALMART_MAX_ATTEMPTS})."

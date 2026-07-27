@@ -239,6 +239,23 @@ class TestAssistant(unittest.TestCase):
         self.assertEqual(mock_run.call_count, assistant.WALMART_MAX_ATTEMPTS)
 
     @patch("subprocess.run")
+    def test_add_to_cart_retries_on_unparseable_output_then_gives_up(self, mock_run):
+        # A zero exit with output that doesn't match WALMART_RESULT_PATTERN (e.g. the
+        # AppleScript's output format drifted, or stdout was empty) must be treated as
+        # a failed attempt, not silently accepted as success.
+        mock_run.return_value = MagicMock(returncode=0, stdout="unexpected output format\n", stderr="")
+        with self.assertRaises(RuntimeError):
+            assistant.add_to_cart(["milk"])
+        self.assertEqual(mock_run.call_count, assistant.WALMART_MAX_ATTEMPTS)
+
+    @patch("subprocess.run")
+    def test_add_to_cart_retries_on_empty_stdout_then_gives_up(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        with self.assertRaises(RuntimeError):
+            assistant.add_to_cart(["milk"])
+        self.assertEqual(mock_run.call_count, assistant.WALMART_MAX_ATTEMPTS)
+
+    @patch("subprocess.run")
     def test_add_to_cart_gives_up_after_repeated_timeouts(self, mock_run):
         import subprocess
         mock_run.side_effect = subprocess.TimeoutExpired(cmd="osascript", timeout=assistant.WALMART_TIMEOUT_SECONDS)
