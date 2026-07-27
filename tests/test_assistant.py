@@ -106,6 +106,25 @@ class TestAssistant(unittest.TestCase):
             }
         })
 
+    def test_load_seen_prune_write_is_atomic(self):
+        # The prune/migrate write-back goes through the same atomic writer as save_seen;
+        # a torn state.json here would make the next load return an empty seen set.
+        import os as os_mod
+        from datetime import timedelta
+        old_date = (date.today() - timedelta(days=31)).isoformat()
+        self.state_file_path.write_text(json.dumps({
+            "seen": {"old_task": old_date, "kept_task": date.today().isoformat()}
+        }))
+
+        with patch("assistant.os.replace", wraps=os_mod.replace) as mock_replace:
+            seen = assistant.load_seen()
+
+        self.assertEqual(seen, {"kept_task"})
+        mock_replace.assert_called_once()
+        src, dst = mock_replace.call_args[0]
+        self.assertEqual(Path(dst), self.state_file_path)
+        self.assertEqual(Path(src).parent, self.state_file_path.parent)
+
     def test_normalize_seen_list_to_dict(self):
         today_str = date.today().isoformat()
         self.assertEqual(

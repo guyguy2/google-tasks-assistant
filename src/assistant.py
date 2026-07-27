@@ -207,6 +207,33 @@ def _normalize_seen(raw) -> dict:
     return {}
 
 
+def _write_state(seen_map: dict) -> None:
+    """Writes `{"seen": seen_map}` to state.json atomically.
+
+    Every write goes through here: a torn state.json makes load_seen() fall back to an
+    empty set, which re-pushes the whole task list (duplicate Todoist entries, a re-driven
+    cart, re-billed Obsidian calls). The temp file must share state.json's directory, since
+    os.replace() is only atomic within one filesystem.
+    """
+    content = json.dumps({"seen": seen_map}, indent=2)
+    tmp_fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{STATE_FILE.stem}.",
+        suffix=".tmp",
+        dir=STATE_FILE.parent,
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as tmp_file:
+            tmp_file.write(content)
+        os.replace(tmp_path, STATE_FILE)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def load_seen() -> set:
     if STATE_FILE.exists():
         try:
@@ -231,7 +258,7 @@ def load_seen() -> set:
 
             # If any tasks were pruned, or we migrated from a list format, save it
             if len(pruned_seen) < len(raw_seen) or isinstance(data.get("seen"), list):
-                STATE_FILE.write_text(json.dumps({"seen": pruned_seen}, indent=2))
+                _write_state(pruned_seen)
                 logger.info(f"Pruned/Migrated seen tasks in {STATE_FILE.name}")
 
             logger.info(f"Loaded {len(seen_set)} seen task ID(s) from {STATE_FILE.name}")
@@ -261,27 +288,7 @@ def save_seen(seen: set) -> None:
 
         # Sort keys to keep state.json deterministic and readable
         sorted_seen = {k: new_seen[k] for k in sorted(new_seen.keys())}
-        content = json.dumps({"seen": sorted_seen}, indent=2)
-
-        # Atomic replace within the same directory so a crash mid-write cannot
-        # leave state.json truncated (which load_seen would treat as empty).
-        tmp_fd, tmp_name = tempfile.mkstemp(
-            prefix=f".{STATE_FILE.stem}.",
-            suffix=".tmp",
-            dir=STATE_FILE.parent,
-        )
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(tmp_fd, "w", encoding="utf-8") as tmp_file:
-                tmp_file.write(content)
-            os.replace(tmp_path, STATE_FILE)
-        except Exception:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-
+        _write_state(sorted_seen)
         logger.info(f"Saved {len(seen)} seen task ID(s) to {STATE_FILE.name}")
     except Exception as e:
         logger.error(f"Failed to write state file {STATE_FILE.name}: {e}")
