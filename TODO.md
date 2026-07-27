@@ -24,21 +24,118 @@ Plan reference: `specs/google-tasks-personal-assistant.html`.
 
 ## Open work
 
-Collated from a 3-agent review (Claude, Grok, AGY) of `src/assistant.py` + `tests/test_assistant.py`.
-Items reference symbol names only — line numbers drifted with every change and were dropped.
+Collated from a second 3-agent review (Claude, Grok, AGY) of `src/assistant.py` + `tests/test_assistant.py`,
+then re-verified against the source before being written down. Items reference symbol names only —
+line numbers drifted with every change and were dropped.
 
-### P3 — quality / maintainability
+### P1 — correctness / money / data loss
 
-- [ ] **Misc.**
-  - Hardcoded absolute paths, no validation: `WALMART_SCRIPT`, `OBSIDIAN_VAULT_DIR`, `TASKLIST`. Minor per CLAUDE.md's personal-script framing.
-  - PII (shopping items, vault questions) logged plaintext at INFO into unrotated per-day logs (`logs/`); no retention policy. (Claude)
-  - Redundant post-loop `save_seen()` in `sync()` — already called inside the loop after every successful push. (AGY)
-  - No `--check-deps` diagnostic for silent launchd/OAuth failures flagged in CLAUDE.md. (AGY)
+- [ ] **Processed tasks are never actually completed, so the 30-day prune re-runs them.**
+  `mark_task_title_done()` patches only `title` (appends `" DONE"`); it never sets `status: "completed"`.
+  The task therefore stays in the `showCompleted: false` result set forever, while `load_seen()` drops its
+  ID after 30 days — so on day 31 the same task is processed a second time: the cart is re-driven, an
+  Obsidian question is re-billed (~$0.82), and Todoist gets a fresh task titled "Call Bob DONE".
+  Fix: either include `"status": "completed"` in the `gws tasks tasks patch` body (unverified that the
+  API/CLI accepts `status` alongside title/notes in one patch), or stop pruning IDs for tasks that can
+  still come back incomplete. **This is a product decision, not a mechanical fix:** completing the task
+  removes it from the phone's list entirely, which contradicts CLAUDE.md's deliberate "source task visibly
+  shows it was processed" `" DONE"` rename. Pick the prune-side fix to keep the visible-DONE behavior.
+- [ ] **`gws tasks tasks list` is never paginated.**
+  `_gws_tasks_list()` sends only `{"tasklist", "showCompleted": false}` — no `maxResults`, no
+  `nextPageToken` loop, and `gws` does **not** auto-paginate unless asked (confirmed via
+  `gws tasks tasks list --help`: pagination is the opt-in `--page-all` flag). The Tasks API pages at 20 by
+  default (100 max), so once the incomplete list is longer than a page, the overflow is silently invisible
+  to every poll. Compounds with the item above: because nothing is ever marked completed, the list only grows.
+  Fix: pass a high `maxResults` in `--params` and loop on `nextPageToken`, or use `--page-all` — note that
+  flag emits **NDJSON, one JSON object per page**, so `fetch_tasks()`'s single `json.loads(result.stdout)`
+  has to become a per-line parse that concatenates each page's `items`.
+- [ ] **`add_to_cart()` reads unparseable AppleScript output as success.**
+  The guard is `if match and match.group(1) != match.group(2)` — when `WALMART_RESULT_PATTERN` does not
+  match at all (output format drift, empty stdout on a zero exit), control falls straight through to the
+  "Successfully added" log and `return`. Nothing was verified, the task is marked DONE and seen, and no
+  retry happens.
+  Fix: treat a non-match as a failed attempt (`continue`), same as the partial-failure branch, so it
+  retries and ultimately raises.
+- [ ] **`state.json` is written non-atomically.**
+  `save_seen()` calls `STATE_FILE.write_text()` directly; a crash or launchd kill mid-write leaves
+  truncated JSON. `load_seen()` catches the parse failure and returns an **empty** set, so the next run
+  re-pushes every task in the list — duplicate Todoist entries, a re-driven cart, re-billed Obsidian calls.
+  Fix: write to a temp file in the same directory and `os.replace()` it over `state.json`.
+- [ ] **Todoist pre-fetch failure silently degrades into duplicate creation.**
+  `fetch_todoist_tasks()` catches broad `Exception` and returns `{}`. Every Todoist-routed task in that
+  run then takes the "no existing task" branch in `send_to_todoist()` and creates a new task even when one
+  with the same title already exists. The only signal is a log line nobody reads.
+  Fix: distinguish "no matching task" from "cache unavailable" — on a pre-fetch failure, skip Todoist-routed
+  tasks for this run (leave them unseen) rather than pushing against an empty cache.
+- [ ] **Obsidian answers are re-billed when only the notes write fails.**
+  Documented under Known limitations, but the fix is concrete: `ask_obsidian()` succeeding followed by a
+  permanently failing `mark_task_title_done()` re-pays ~$0.82 every 20 minutes.
+  Fix: persist the answer to a local sidecar keyed by task ID before/at patch time, and have later polls
+  replay only the notes write when a sidecar answer exists, never re-invoking `claude -p`.
+
+### P2 — robustness / privacy
+
+- [ ] **A bare Walmart title with no notes carts trigger noise.**
+  The Obsidian route waits for a real question, but the Walmart route does not: title `"Walmart."` with
+  empty notes still reaches `add_to_cart()` with whatever `extract_walmart_item()` left over.
+  Fix: when the leftover is in `WALMART_BARE_LEFTOVERS` (or `split_items()` comes back empty) and there
+  are no notes, leave the task unseen for a later poll, mirroring the Obsidian empty-question path.
+- [ ] **Todoist cache collapses same-titled tasks.** `fetch_todoist_tasks()` keys by lowercased content, so
+  N active tasks with the same title become one entry (last write wins) and an update can hit the wrong
+  task. Fix: keep a list per title and only auto-update when the match is unique.
+- [ ] **A task with a missing `id` is processed anyway.** `sync()` guards the empty title but not a falsy
+  `tid`, so `None` reaches the patch call and `seen`, landing in `state.json` as a `"null"` key.
+  Fix: `continue` (with a log line) when `task.get("id")` is falsy, mirroring the title guard.
+- [ ] **Unverified: how `claude -p` parses a dash-leading question.** The question is the *value* of `-p`,
+  so a question starting with `-` may be taken as a flag. Not reproduced — check first. If it is a real
+  problem the fix is `-p=<question>` as one token; a `--` terminator would not help, since `--` would just
+  become the value of `-p`.
+- [ ] **No startup validation of the hardcoded paths.** `WALMART_SCRIPT`, `OBSIDIAN_VAULT_DIR`, `TASKLIST`
+  are absolute constants; a missing script or vault only surfaces as an opaque subprocess error deep in a
+  route, under launchd where nobody sees it. Fix: a `--check-deps` mode that verifies `gws`/`td`/`claude`/
+  `osascript` are on PATH and that the script and vault paths exist, printing one diagnostic report — also
+  the fastest way to check the unverified launchd OAuth path flagged in CLAUDE.md.
+- [ ] **PII logged in the clear, forever.** Task titles, shopping lists, vault questions, and vault answers
+  go to `logs/YYYY-MM-DD.log` at INFO with no rotation or retention.
+  Fix: redact or truncate sensitive payloads at INFO (keep full detail at DEBUG) and add a retention sweep
+  for old daily logs.
+
+### P3 — maintainability
+
+- [ ] **Redundant post-loop `save_seen()` in `sync()`** — already called inside the loop after every
+  successful push, so it can only ever re-write identical state.
+- [ ] **`sync()` writes `seen`/`save_seen()` outside the per-task `try`.** Confirmed: the routing and
+  mark-done run inside the guarded block, but `seen.add(tid)` / `save_seen(seen)` sit after its `except`.
+  A `save_seen()` re-raise therefore escapes to the outer handler and aborts the whole run with the push
+  already done and the ID unpersisted, so the next poll duplicates it and the rest of the batch is dropped.
+  Fix: bring the state write inside the guarded block, so a state-write failure is isolated like any other
+  per-task failure.
+- [ ] **`send_to_todoist()` always re-sends the due date on an update.** `if due:` appends `--due` without
+  comparing to `existing_task["due"]["date"]`, producing needless `td task update` calls and a misleading
+  "Changes: due date (...)" log line when nothing changed.
+- [ ] **The seen-state list-to-dict migration is written twice**, independently, in `load_seen()` and
+  `save_seen()`. Fix: one `_normalize_seen(raw) -> dict` helper used by both.
+- [ ] **The `sync()` loop body is one ~90-line block covering four routes.** The mixed extraction, side
+  effects, logging, and printing is what let the mark-done-`False` handling drift between routes.
+  Fix: one small `_handle_<route>(task)` helper per route returning `(notes_or_None, handled_ok)`, called
+  from the same loop — same module, no new files (the module split stays rejected).
+- [ ] **CLAUDE.md's dedup-state bullet is stale.** It documents `{"seen": [taskId, ...]}`; the code has
+  used `{taskId: dateAdded}` with a 30-day prune since the pruning change. Fix while fixing the prune bug
+  above, so the prune's interaction with never-completed tasks is documented in the same pass.
 
 ### Testing gaps to backfill
 
-- [ ] `fetch_tasks()` reauth-success-retry path (the `gws auth login --services tasks` branch) — only the non-TTY failure is covered.
-- [ ] Non-auth `gws` error handling in `sync()`.
+- [ ] `fetch_tasks()` reauth-success-retry path — TTY true, first list raises `authError`, `gws auth login`
+  succeeds, retry returns tasks; assert two list calls and one login call. Only the non-TTY failure is covered.
+- [ ] Non-auth `gws` error handling in `fetch_tasks()`/`sync()` (asserts the log + `sys.exit` message).
+- [ ] `add_to_cart()` with stdout that does not match `WALMART_RESULT_PATTERN` — pins the P1 bug above so
+  it cannot regress; every current test's mock stdout matches the pattern.
+- [ ] `fetch_todoist_tasks()` degrade path — `subprocess.run` raises, assert `{}` is returned, not a crash.
+- [ ] `_gws_tasks_list()` `TimeoutExpired` propagation — CLAUDE.md says it aborts the run; nothing pins it.
+- [ ] `single_instance_lock()` — acquire success (pid written), contention yields a clean exit 0, and the
+  lock file is never unlinked. The whole reason the lock exists is unattended overlap.
+- [ ] `sync()` return value — a failed route returns non-zero and a batch where the remaining tasks succeed
+  still returns 0. That count is the only failure signal launchd gets.
 
 ### Future enhancements
 
@@ -66,7 +163,7 @@ Items reference symbol names only — line numbers drifted with every change and
 - **Residual trigger false positives.** A title that *starts* with a trigger word still routes on it: "Walmart earnings report" goes to the cart, "Obsidian polish stone" bills a `claude -p` call. Distinguishing those from "Walmart: milk" needs semantics, not regex. Workaround is the escape prefix: "Todoist: Walmart earnings report".
 - **Keyring/Interactive Auth in non-TTY**: Since background daemon/scheduler execution runs in non-interactive environments, automated OAuth re-authentication is prevented via TTY checks and exits cleanly to avoid hanging. Manual execution is required to refresh auth if tokens expire.
 - **Obsidian `claude -p` auth under launchd is unverified.** Validated interactively (manual terminal run); unattended scheduled runs use the same subscription/OAuth login but that path hasn't been confirmed to work with no GUI session present. If Obsidian tasks never complete via the scheduled job, check this first.
-- **Obsidian retry cost.** Unlike Walmart's free local AppleScript retries, each `claude -p` attempt costs real money (~$0.82 observed, capped at `OBSIDIAN_MAX_BUDGET_USD` per call). A permanently-broken Obsidian task retries every ~20 minutes until fixed or noticed. This loop now has **two** entry points: `ask_obsidian()` failing (free-ish, fails before billing much), and — since the answer-loss fix — `ask_obsidian()` *succeeding* and the notes write then failing permanently, which bills the full ~$0.82 on every iteration. The most plausible permanent trigger (`build_updated_notes()` overrunning the notes cap) is now closed — the limit was probed against the live API and is 8192 UTF-16 code units, which the code counts correctly. Non-zero exit status (see per-task failure isolation) remains the signal that some other permanent failure is looping.
+- **Obsidian retry cost.** Unlike Walmart's free local AppleScript retries, each `claude -p` attempt costs real money (~$0.82 observed, capped at `OBSIDIAN_MAX_BUDGET_USD` per call). A permanently-broken Obsidian task retries every ~20 minutes until fixed or noticed. This loop now has **two** entry points: `ask_obsidian()` failing (free-ish, fails before billing much), and — since the answer-loss fix — `ask_obsidian()` *succeeding* and the notes write then failing permanently, which bills the full ~$0.82 on every iteration. The most plausible permanent trigger (`build_updated_notes()` overrunning the notes cap) is now closed — the limit was probed against the live API and is 8192 UTF-16 code units, which the code counts correctly. Non-zero exit status (see per-task failure isolation) remains the signal that some other permanent failure is looping. **No longer fully accepted:** the answer-sidecar item under Open work / P1 would make the notes-write retry free by replaying a stored answer instead of re-invoking `claude -p`.
 
 ## Explicitly NOT doing
 
