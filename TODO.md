@@ -20,7 +20,10 @@ Plan reference: `specs/google-tasks-personal-assistant.html`.
 - All `gws`/`td` subprocess calls bounded by `CLI_TIMEOUT_SECONDS`.
 - Overlapping runs prevented by an `fcntl.flock` single-instance lock (`assistant.lock`); a losing run logs a WARNING and exits 0.
 - Google Tasks' notes cap probed against the live API: 8192 UTF-16 code units (not characters, not bytes). `build_updated_notes()` counts and truncates in those units.
-- 79 unit tests, all passing (`uv run python -m unittest tests/test_assistant.py`).
+- `fetch_tasks()` paginates (`maxResults` + `nextPageToken` loop), so the incomplete list is read in full.
+- All `state.json` writes are atomic (temp file in the same directory + `os.replace()`), on both the save
+  and the prune path.
+- 92 unit tests, all passing (`uv run python -m unittest tests/test_assistant.py`).
 
 ## Open work
 
@@ -40,27 +43,6 @@ line numbers drifted with every change and were dropped.
   still come back incomplete. **This is a product decision, not a mechanical fix:** completing the task
   removes it from the phone's list entirely, which contradicts CLAUDE.md's deliberate "source task visibly
   shows it was processed" `" DONE"` rename. Pick the prune-side fix to keep the visible-DONE behavior.
-- [ ] **`gws tasks tasks list` is never paginated.**
-  `_gws_tasks_list()` sends only `{"tasklist", "showCompleted": false}` — no `maxResults`, no
-  `nextPageToken` loop, and `gws` does **not** auto-paginate unless asked (confirmed via
-  `gws tasks tasks list --help`: pagination is the opt-in `--page-all` flag). The Tasks API pages at 20 by
-  default (100 max), so once the incomplete list is longer than a page, the overflow is silently invisible
-  to every poll. Compounds with the item above: because nothing is ever marked completed, the list only grows.
-  Fix: pass a high `maxResults` in `--params` and loop on `nextPageToken`, or use `--page-all` — note that
-  flag emits **NDJSON, one JSON object per page**, so `fetch_tasks()`'s single `json.loads(result.stdout)`
-  has to become a per-line parse that concatenates each page's `items`.
-- [ ] **`add_to_cart()` reads unparseable AppleScript output as success.**
-  The guard is `if match and match.group(1) != match.group(2)` — when `WALMART_RESULT_PATTERN` does not
-  match at all (output format drift, empty stdout on a zero exit), control falls straight through to the
-  "Successfully added" log and `return`. Nothing was verified, the task is marked DONE and seen, and no
-  retry happens.
-  Fix: treat a non-match as a failed attempt (`continue`), same as the partial-failure branch, so it
-  retries and ultimately raises.
-- [ ] **`state.json` is written non-atomically.**
-  `save_seen()` calls `STATE_FILE.write_text()` directly; a crash or launchd kill mid-write leaves
-  truncated JSON. `load_seen()` catches the parse failure and returns an **empty** set, so the next run
-  re-pushes every task in the list — duplicate Todoist entries, a re-driven cart, re-billed Obsidian calls.
-  Fix: write to a temp file in the same directory and `os.replace()` it over `state.json`.
 - [ ] **Todoist pre-fetch failure silently degrades into duplicate creation.**
   `fetch_todoist_tasks()` catches broad `Exception` and returns `{}`. Every Todoist-routed task in that
   run then takes the "no existing task" branch in `send_to_todoist()` and creates a new task even when one
@@ -113,23 +95,13 @@ line numbers drifted with every change and were dropped.
 - [ ] **`send_to_todoist()` always re-sends the due date on an update.** `if due:` appends `--due` without
   comparing to `existing_task["due"]["date"]`, producing needless `td task update` calls and a misleading
   "Changes: due date (...)" log line when nothing changed.
-- [ ] **The seen-state list-to-dict migration is written twice**, independently, in `load_seen()` and
-  `save_seen()`. Fix: one `_normalize_seen(raw) -> dict` helper used by both.
 - [ ] **The `sync()` loop body is one ~90-line block covering four routes.** The mixed extraction, side
   effects, logging, and printing is what let the mark-done-`False` handling drift between routes.
   Fix: one small `_handle_<route>(task)` helper per route returning `(notes_or_None, handled_ok)`, called
   from the same loop — same module, no new files (the module split stays rejected).
-- [ ] **CLAUDE.md's dedup-state bullet is stale.** It documents `{"seen": [taskId, ...]}`; the code has
-  used `{taskId: dateAdded}` with a 30-day prune since the pruning change. Fix while fixing the prune bug
-  above, so the prune's interaction with never-completed tasks is documented in the same pass.
-
 ### Testing gaps to backfill
 
-- [ ] `fetch_tasks()` reauth-success-retry path — TTY true, first list raises `authError`, `gws auth login`
-  succeeds, retry returns tasks; assert two list calls and one login call. Only the non-TTY failure is covered.
 - [ ] Non-auth `gws` error handling in `fetch_tasks()`/`sync()` (asserts the log + `sys.exit` message).
-- [ ] `add_to_cart()` with stdout that does not match `WALMART_RESULT_PATTERN` — pins the P1 bug above so
-  it cannot regress; every current test's mock stdout matches the pattern.
 - [ ] `fetch_todoist_tasks()` degrade path — `subprocess.run` raises, assert `{}` is returned, not a crash.
 - [ ] `_gws_tasks_list()` `TimeoutExpired` propagation — CLAUDE.md says it aborts the run; nothing pins it.
 - [ ] `single_instance_lock()` — acquire success (pid written), contention yields a clean exit 0, and the
@@ -143,6 +115,23 @@ line numbers drifted with every change and were dropped.
 
 ## Completed
 
+- [x] **Unpaginated task list.** `fetch_tasks()` now sends `maxResults: 100` and loops on `nextPageToken`,
+  accumulating every page's `items` (bounded by `MAX_PAGES`, which logs a warning if it is ever hit).
+  `gws` does not auto-paginate unless asked, so anything past the API's 20-item default page was invisible
+  to every poll. The per-page call moved into `_fetch_tasks_page()`, which keeps the auth-error recovery in
+  one place — a re-auth mid-pagination resumes at the same `pageToken`. Tests cover single-page, two-page,
+  and interactive auth recovery (the last also closes the reauth-success-retry gap that was open here).
+- [x] **`add_to_cart()` read unparseable output as success.** A non-matching `WALMART_RESULT_PATTERN` now
+  logs a warning with the offending stdout and counts as a failed attempt, so the loop retries and finally
+  raises instead of falling through to the success log with nothing verified. Two regression tests
+  (unparseable stdout, empty stdout) pin it.
+- [x] **Non-atomic `state.json` writes.** Every write now goes through `_write_state()`: a temp file in
+  `state.json`'s own directory, then `os.replace()`. A torn state file is not cosmetic — `load_seen()`
+  treats it as unparseable and returns an *empty* seen set, re-pushing the entire task list. Both write
+  sites are covered: `save_seen()` and `load_seen()`'s prune/migrate write-back, which was still calling
+  `write_text()` after the first pass and was fixed at merge. The duplicated list-to-dict migration is now
+  one `_normalize_seen()` helper shared by both. Also fixed CLAUDE.md's stale dedup-state bullet, which
+  still documented the legacy `{"seen": [taskId, ...]}` list shape.
 - [x] **`split_items` over-splits on "and".** The conjunction split now runs inside every comma/semicolon part, which fixes the more common bug found on the way: "milk, bread and eggs" used to yield 2 items ("milk", "bread and eggs") while the Oxford-comma form worked. Compound names are masked to sentinels before the split and restored after, so they survive anywhere in the string instead of only as the entire string ("mac and cheese and ham" -> 2 items). The list shrank from 13 literals to 8 `(left, right)` halves, with each entry now covering both the "and" and "&" spelling. Trailing `!`/`?` are stripped from items. Residual (unlisted compounds like "fish and chips" still split) documented in CLAUDE.md's Gotchas.
 - [x] **DRY: dead + duplicated Todoist code.** `find_todoist_task()` deleted; a `None` `todoist_cache` in `send_to_todoist()` now means "no existing task known" rather than triggering a per-task `td task list` lookup, which is what the pre-fetch cache exists to avoid. `_get_error_reason` / `_parse_error_message` kept as names (6 call sites) but now share one `_error_payload()` JSON extractor.
 - [x] **No lock file / concurrent runs.** `__main__` wraps `sync()` in `single_instance_lock()` — `fcntl.flock(LOCK_EX|LOCK_NB)` on a gitignored `assistant.lock`. Losing the race logs a WARNING with the holder's pid and exits 0 (an overlap is expected; non-zero stays reserved for per-task failures). No stale-lock policy is needed or wanted: the kernel releases a `flock` when the fd closes, including on SIGKILL and power loss, so a timestamp check would only add the `WALMART_WALL_CLOCK_BUFFER_SECONDS` sleep-clock bug back in. The lock file is never unlinked. Verified live (normal run + a held-lock run that skipped cleanly).
