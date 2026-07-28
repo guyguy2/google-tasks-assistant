@@ -602,6 +602,54 @@ class TestAssistant(unittest.TestCase):
 
         mock_add.assert_called_once_with(["Activia", "gogurt", "cornflakes"])
 
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.add_to_cart")
+    def test_sync_walmart_quantity(self, mock_add, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_qty", "title": "Walmart: 5 yogurts and 2 milk", "notes": ""},
+        ]
+        mock_fetch_td.return_value = {}
+
+        assistant.sync()
+
+        mock_add.assert_called_once_with(["yogurts"] * 5 + ["milk"] * 2)
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.add_to_cart")
+    def test_sync_walmart_quantity_clamped(self, mock_add, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_qty_high", "title": "Walmart: 12 yogurts", "notes": ""},
+        ]
+        mock_fetch_td.return_value = {}
+
+        assistant.sync()
+
+        mock_add.assert_called_once_with(["yogurts"] * assistant.WALMART_MAX_QUANTITY)
+
+    def test_parse_item_quantity(self):
+        cases = [
+            ("yogurt", ("yogurt", 1)),
+            ("5 yogurts", ("yogurts", 5)),
+            ("2 milk", ("milk", 2)),
+            ("1 milk", ("milk", 1)),
+            ("10 yogurts", ("yogurts", assistant.WALMART_MAX_QUANTITY)),
+            ("0 yogurts", ("yogurts", 1)),
+            ("2 lb ground beef", ("2 lb ground beef", 1)),
+            ("5 oz cheese", ("5 oz cheese", 1)),
+            ("1 gallon milk", ("1 gallon milk", 1)),
+            ("5", ("5", 1)),
+            ("5lb bag of dog food", ("5lb bag of dog food", 1)),
+            ("2% milk", ("2% milk", 1)),
+            ("2 dozen eggs", ("dozen eggs", 2)),
+        ]
+        for item, expected in cases:
+            with self.subTest(item=item):
+                self.assertEqual(assistant.parse_item_quantity(item), expected)
+
     def test_extract_walmart_item(self):
         cases = [
             ("Add pretzels to Walmart cart", "pretzels"),

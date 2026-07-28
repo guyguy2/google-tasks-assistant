@@ -35,6 +35,27 @@ WALMART_TIMEOUT_SECONDS = 120
 WALMART_WALL_CLOCK_BUFFER_SECONDS = 60
 WALMART_MAX_ATTEMPTS = 3
 WALMART_RESULT_PATTERN = re.compile(r"(\d+)/(\d+) items added to cart")
+# Caps a per-item quantity like "5 yogurts" - no retry/confirmation loop guards the
+# real-money AppleScript add-to-cart calls, so an unbounded number (typo, voice-to-text
+# misfire) must not be able to cart dozens of an item unattended.
+WALMART_MAX_QUANTITY = 5
+# Leading count: "5 yogurts" -> qty 5, name "yogurts". Requires whitespace after the
+# digits, so a size/percentage glued to a word ("2% milk") never matches.
+WALMART_QUANTITY_PATTERN = re.compile(r"^(\d+)\s+(.+)$")
+# When the word right after the number is a physical unit, the number describes the
+# size of ONE item, not a count of items - "5 lb bag of dog food" means one 5-pound
+# bag, not five "lb bag of dog food" searches. Only weight/volume units are listed;
+# "dozen" is deliberately absent since "2 dozen eggs" as a qty-2 search still lands
+# the right product.
+WALMART_QUANTITY_UNIT_WORDS = {
+    "lb", "lbs", "pound", "pounds",
+    "oz", "ounce", "ounces",
+    "gallon", "gallons", "gal",
+    "quart", "quarts", "qt",
+    "liter", "liters", "litre", "litres", "l",
+    "kg", "g", "gram", "grams",
+    "ml",
+}
 # Anchored to shopping-shaped phrasings rather than a bare "walmart" substring, so real
 # tasks like "Read Walmart earnings report" or "Call Walmart" don't get driven into Chrome.
 # The trailing form deliberately requires on/at/from ("pretzels at walmart"), since bare
@@ -671,6 +692,35 @@ def split_items(item_str: str) -> list[str]:
     return items
 
 
+def parse_item_quantity(item: str) -> tuple[str, int]:
+    """Splits a leading count off an item string: "5 yogurts" -> ("yogurts", 5).
+
+    No leading number, or a number stuck to a physical unit word (WALMART_QUANTITY_UNIT_WORDS,
+    e.g. "5 lb bag of dog food"), returns the item unchanged with quantity 1. A parsed quantity
+    is clamped to [1, WALMART_MAX_QUANTITY].
+    """
+    match = WALMART_QUANTITY_PATTERN.match(item.strip())
+    if not match:
+        return item, 1
+
+    rest = match.group(2).strip()
+    if not rest:
+        return item, 1
+
+    first_word = re.split(r"\s", rest, 1)[0].strip(".,").lower()
+    if first_word in WALMART_QUANTITY_UNIT_WORDS:
+        return item, 1
+
+    quantity = int(match.group(1))
+    if quantity < 1:
+        quantity = 1
+    elif quantity > WALMART_MAX_QUANTITY:
+        logger.warning(f"Quantity {quantity} for '{item}' exceeds cap; using {WALMART_MAX_QUANTITY}.")
+        quantity = WALMART_MAX_QUANTITY
+
+    return rest, quantity
+
+
 def add_to_cart(items: list[str]) -> None:
     for attempt in range(1, WALMART_MAX_ATTEMPTS + 1):
         logger.info(
@@ -924,7 +974,10 @@ def sync(tasklist: str = TASKLIST) -> int:
                         item_text = f"{item_name}\n{notes}" if item_name else notes
                     else:
                         item_text = item_name
-                    items = split_items(item_text)
+                    items = []
+                    for raw_item in split_items(item_text):
+                        name, quantity = parse_item_quantity(raw_item)
+                        items.extend([name] * quantity)
                     logger.info(f"Task matches Walmart trigger. Routing {items} to Walmart cart.")
                     add_to_cart(items)
                     for item in items:
