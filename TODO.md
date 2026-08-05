@@ -153,9 +153,9 @@ line numbers drifted with every change and were dropped.
 - [x] **Unpaginated task list.** `fetch_tasks()` now sends `maxResults: 100` and loops on `nextPageToken`,
   accumulating every page's `items` (bounded by `MAX_PAGES`, which logs a warning if it is ever hit).
   `gws` does not auto-paginate unless asked, so anything past the API's 20-item default page was invisible
-  to every poll. The per-page call moved into `_fetch_tasks_page()`, which keeps the auth-error recovery in
-  one place — a re-auth mid-pagination resumes at the same `pageToken`. Tests cover single-page, two-page,
-  and interactive auth recovery (the last also closes the reauth-success-retry gap that was open here).
+  to every poll. The per-page call moved into `_fetch_tasks_page()`. Tests cover single-page, two-page, and
+  the auth-failure-mid-pagination abort (see the gws-auth-fail-fast entry below — interactive re-auth was
+  since removed entirely).
 - [x] **`add_to_cart()` read unparseable output as success.** A non-matching `WALMART_RESULT_PATTERN` now
   logs a warning with the offending stdout and counts as a failed attempt, so the loop retries and finally
   raises instead of falling through to the success log with nothing verified. Two regression tests
@@ -178,14 +178,14 @@ line numbers drifted with every change and were dropped.
 - [x] **Decide on scheduling.** Configured and loaded a launchd agent plist at `~/Library/LaunchAgents/com.guy.gtasks-todoist.plist` (using `scheduling/generate_plist.py`) to run the sync script every 20 minutes during business days and hours.
 - [x] **Pre-fetch Todoist tasks.** Cache the list of active tasks *once* before entering the sync loop to avoid calling `td task list --json` on every item ($O(N)$ CLI calls).
 - [x] **Timestamped logging.** Implement daily logging under the project root's `logs/` directory (e.g. `logs/YYYY-MM-DD.log`) using Python's standard `logging` module.
-- [x] **TTY checks for Auth Prompts.** Check `sys.stdout.isatty()` before running interactive commands (like GWS auth login retries) to prevent silent hangs in background execution.
+- [x] **GWS auth fails fast, no interactive retry.** The old `sys.stdout.isatty()`-gated interactive `gws auth login` retry in `_fetch_tasks_page()` is removed entirely — it could still hang/misbehave since a real terminal's TTY doesn't guarantee the OAuth browser flow completes unattended. Any auth error now fails fast. Two call sites: the list-fetch (`_fetch_tasks_page()`) has no task in hand yet, so it just logs and `sys.exit`s. Per-task patches (`mark_task_title_done()`) do have a task in hand, so before failing they make one best-effort separate patch call renaming that task's title to `"<title> - gws auth needed"` (visible on the phone without opening the task), then raise `GwsAuthError`, which `sync()`'s per-task loop deliberately does not catch as an ordinary failure — it propagates and aborts the whole run. The Todoist/Walmart (cosmetic) call site marks the task seen before re-raising since the push already happened; the Help/Obsidian (load-bearing) site does not, since the answer was never persisted.
 - [x] **Unit Tests.** Implement a comprehensive unit test suite in `tests/test_assistant.py` with mock-based validation of GWS tasks, Todoist syncing, and Walmart routing.
 - [x] **`state.json` pruning**: Seen Google Task IDs older than 30 days are pruned on load; the legacy list format is migrated to `{taskId: dateAdded}` (see `load_seen()`).
 
 ## Known limitations (accepted, KISS)
 
 - **Residual trigger false positives.** A title that *starts* with a trigger word still routes on it: "Walmart earnings report" goes to the cart, "Obsidian polish stone" bills a `claude -p` call. Distinguishing those from "Walmart: milk" needs semantics, not regex. Workaround is the escape prefix: "Todoist: Walmart earnings report".
-- **Keyring/Interactive Auth in non-TTY**: Since background daemon/scheduler execution runs in non-interactive environments, automated OAuth re-authentication is prevented via TTY checks and exits cleanly to avoid hanging. Manual execution is required to refresh auth if tokens expire.
+- **No automated GWS re-auth, ever.** Background/scheduled execution runs unattended, so there is no automated OAuth re-authentication attempt at all now (not even a TTY-gated one) — see the gws-auth-fail-fast entry above. Manual `gws auth login --services tasks` is always required to refresh auth; the assistant surfaces this by failing fast and, when a task is in hand, renaming it with "- gws auth needed".
 - **Obsidian `claude -p` auth under launchd is unverified.** Validated interactively (manual terminal run); unattended scheduled runs use the same subscription/OAuth login but that path hasn't been confirmed to work with no GUI session present. If Obsidian tasks never complete via the scheduled job, check this first.
 - **Obsidian retry cost.** Unlike Walmart's free local AppleScript retries, each `claude -p` attempt costs real money (~$0.82 observed, capped at `OBSIDIAN_MAX_BUDGET_USD` per call). A permanently-broken Obsidian task retries every ~20 minutes until fixed or noticed. This loop now has **two** entry points: `ask_obsidian()` failing (free-ish, fails before billing much), and — since the answer-loss fix — `ask_obsidian()` *succeeding* and the notes write then failing permanently, which bills the full ~$0.82 on every iteration. The most plausible permanent trigger (`build_updated_notes()` overrunning the notes cap) is now closed — the limit was probed against the live API and is 8192 UTF-16 code units, which the code counts correctly. Non-zero exit status (see per-task failure isolation) remains the signal that some other permanent failure is looping. **No longer fully accepted:** the answer-sidecar item under Open work / P1 would make the notes-write retry free by replaying a stored answer instead of re-invoking `claude -p`.
 

@@ -15,6 +15,25 @@ from pathlib import Path
 
 logger = logging.getLogger("assistant")
 
+
+# Suffix _mark_gws_auth_needed() appends to a task's title. sync() strips it back off the
+# title it reads (see GWS_AUTH_MARKER_PATTERN) before routing on a later poll - otherwise a
+# Help title stops whole-title-matching HELP_TRIGGER, and an Obsidian title bills a `claude
+# -p` call on a question string with this junk stuck to the end.
+GWS_AUTH_MARKER_SUFFIX = " - gws auth needed"
+# One suffix strip, not repeated: matches only a single trailing occurrence, so if auth
+# flaps across polls the marker doesn't pile up ("... - gws auth needed - gws auth needed").
+GWS_AUTH_MARKER_PATTERN = re.compile(re.escape(GWS_AUTH_MARKER_SUFFIX) + r"$")
+
+
+class GwsAuthError(RuntimeError):
+    """Raised when a gws call fails auth/permissions mid-run (list-fetch auth failures
+    exit directly via sys.exit instead - see _fetch_tasks_page). No automatic re-auth is
+    attempted: launchd runs have no TTY for the OAuth consent flow. Deliberately left
+    uncaught by the per-task try/except in sync() so it aborts the whole run rather than
+    being logged as one more failed task - once gws is confirmed dead, every remaining
+    gws call in the batch would fail the same way."""
+
 STATE_FILE = Path(__file__).parent.parent / "state.json"
 LOCK_FILE = Path(__file__).parent.parent / "assistant.lock"
 TASKLIST = "@default"  # "My Tasks" list ID
@@ -34,7 +53,14 @@ WALMART_TIMEOUT_SECONDS = 120
 # results from a run that most likely straddled a sleep.
 WALMART_WALL_CLOCK_BUFFER_SECONDS = 60
 WALMART_MAX_ATTEMPTS = 3
-WALMART_RESULT_PATTERN = re.compile(r"(\d+)/(\d+) items added to cart")
+# One line per item, in argv order, alongside the human-readable report - see
+# walmart_pick_and_click.js/walmart_cart.applescript. NOMATCH means the picker found no
+# in-stock item on the search results page it was confident matched the search term (e.g.
+# out of stock) and deliberately clicked nothing, rather than guessing at an unrelated
+# product. FAIL is a genuine error (CAPTCHA, sign-in wall, a script exception).
+WALMART_RESULT_LINE_PATTERN = re.compile(r"^RESULT\|(OK|NOMATCH|FAIL)\|(.*)$", re.MULTILINE)
+WALMART_NO_ACTION_HEADER = "\n\n--- Walmart: no action taken ---\n"
+WALMART_NO_ACTION_HEADER_BARE = "Walmart: no action taken:\n"
 # Caps a per-item quantity like "5 yogurts" - no retry/confirmation loop guards the
 # real-money AppleScript add-to-cart calls, so an unbounded number (typo, voice-to-text
 # misfire) must not be able to cart dozens of an item unattended.
@@ -367,40 +393,15 @@ def _fetch_tasks_page(params: dict) -> subprocess.CompletedProcess:
         logger.warning(f"Failed to fetch tasks. Reason: {reason or 'unknown'}, Message: {error_msg}")
 
         if reason in ("authError", "insufficientPermissions"):
-            if not sys.stdout.isatty():
-                logger.error("Authentication required, but running in a non-interactive shell (no TTY). Cannot prompt for login.")
-                sys.exit(
-                    "GWS auth issue. Run `gws auth login --services tasks` manually, "
-                    "since execution is non-interactive."
-                )
-
-            print("GWS auth issue. Re-authenticating with tasks scope...")
-            logger.info("Attempting interactive GWS authentication...")
-            try:
-                subprocess.run(
-                    ["gws", "auth", "login", "--services", "tasks"],
-                    check=True,
-                    timeout=120,
-                )
-                logger.info("Interactive GWS authentication succeeded.")
-            except subprocess.TimeoutExpired:
-                logger.error("Timed out waiting for GWS OAuth consent (120s).")
-                sys.exit(
-                    "Timed out waiting for GWS OAuth consent (120s). "
-                    "Run `gws auth login --services tasks` manually, then retry."
-                )
-            except subprocess.CalledProcessError as auth_err:
-                auth_msg = _parse_error_message(auth_err)
-                logger.error(f"Interactive GWS authentication failed: {auth_msg}")
-                sys.exit(f"Error during authentication: {auth_msg}")
-
-            try:
-                logger.info("Retrying Google Tasks fetch after successful re-auth...")
-                return _gws_tasks_list(params)
-            except subprocess.CalledProcessError as err:
-                err_msg = _parse_error_message(err)
-                logger.error(f"Failed to fetch tasks after re-auth: {err_msg}")
-                sys.exit(f"Error: {err_msg}")
+            # No interactive `gws auth login` attempt: launchd runs have no TTY for the
+            # OAuth consent flow to complete, so it used to hang or fail silently. Fail
+            # fast instead. No task is in hand yet at this call site (the list fetch
+            # itself is what's failing), so there is nothing to write a marker on here -
+            # see mark_task_title_done/GwsAuthError for the per-task marker.
+            logger.error(f"GWS auth needed: {error_msg}")
+            sys.exit(
+                "GWS auth needed. Run `gws auth login --services tasks` manually, then retry."
+            )
         else:
             logger.error(f"Fatal GWS tasks list error: {error_msg}")
             sys.exit(f"Error: {error_msg}")
@@ -721,7 +722,13 @@ def parse_item_quantity(item: str) -> tuple[str, int]:
     return rest, quantity
 
 
-def add_to_cart(items: list[str]) -> None:
+def add_to_cart(items: list[str]) -> list[tuple[str, str]]:
+    """Adds `items` to the Walmart cart. Returns a list of (item, reason) pairs for items
+    the picker took no action on - e.g. out of stock, or no in-stock result it was
+    confident matched the search (see walmart_pick_and_click.js). An empty list means
+    every item was added. NOMATCH never triggers a retry (retrying won't restock a
+    shelf); only a genuine failure (CAPTCHA, sign-in wall, script error, timeout) does,
+    and raises RuntimeError if it persists after WALMART_MAX_ATTEMPTS attempts."""
     for attempt in range(1, WALMART_MAX_ATTEMPTS + 1):
         logger.info(
             f"Executing AppleScript to add {items} to Walmart cart "
@@ -763,24 +770,34 @@ def add_to_cart(items: list[str]) -> None:
             )
             continue
 
-        match = WALMART_RESULT_PATTERN.search(result.stdout or "")
-        if not match:
+        results = WALMART_RESULT_LINE_PATTERN.findall(result.stdout or "")
+        if len(results) != len(items):
             logger.warning(
-                f"Walmart cart AppleScript output didn't match the expected result pattern; "
-                f"treating as failure. stdout={result.stdout!r} "
+                f"Walmart cart AppleScript output didn't have one RESULT line per item "
+                f"(expected {len(items)}, got {len(results)}); treating as failure. "
+                f"stdout={result.stdout!r} (attempt {attempt}/{WALMART_MAX_ATTEMPTS})."
+            )
+            continue
+
+        if any(status == "FAIL" for status, _ in results):
+            logger.warning(
+                f"Walmart cart genuine failure among {items} "
                 f"(attempt {attempt}/{WALMART_MAX_ATTEMPTS})."
             )
             continue
 
-        if match.group(1) != match.group(2):
-            logger.warning(
-                f"Walmart cart partial failure: {match.group(0)} "
-                f"(attempt {attempt}/{WALMART_MAX_ATTEMPTS})."
-            )
-            continue
-
-        logger.info(f"Successfully added {items} to Walmart cart.")
-        return
+        no_action = [
+            (item, detail) for item, (status, detail) in zip(items, results) if status == "NOMATCH"
+        ]
+        # Logs the actual clicked-button label per item, not just the search term - this
+        # is what makes a "searched X, got Y" mismatch (e.g. yogurt -> banana) visible in
+        # the daily log instead of only in stdout, which isn't retained.
+        added = [(item, detail) for item, (status, detail) in zip(items, results) if status == "OK"]
+        logger.info(
+            f"Successfully processed {items} for Walmart cart: added {added}"
+            + (f"; no action taken on {no_action}" if no_action else "") + "."
+        )
+        return no_action
 
     raise RuntimeError(f"Failed to add {items} to Walmart cart after {WALMART_MAX_ATTEMPTS} attempts.")
 
@@ -881,15 +898,36 @@ def build_updated_notes(
     return f"{prefix}{chosen_header}{truncate_utf16(answer, budget)}{OBSIDIAN_TRUNCATION_SUFFIX}"
 
 
+def _mark_gws_auth_needed(tasklist: str, task_id: str, title: str) -> None:
+    """Best-effort marker patch, tried once when a gws auth failure is first detected
+    (from mark_task_title_done). Deliberately a separate, minimal call rather than
+    reusing the patch that just failed - it might fail too if gws is completely dead,
+    which is fine: GwsAuthError is about to abort the run either way, so failure here
+    is only logged, never raised."""
+    params = {"tasklist": tasklist, "task": task_id}
+    body = {"title": f"{title}{GWS_AUTH_MARKER_SUFFIX}"}
+    try:
+        subprocess.run(
+            ["gws", "tasks", "tasks", "patch", "--params", json.dumps(params), "--json", json.dumps(body)],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=CLI_TIMEOUT_SECONDS,
+        )
+        logger.info(f"Marked task {task_id} title with 'gws auth needed'.")
+    except Exception as marker_err:
+        logger.warning(f"Best-effort 'gws auth needed' marker also failed for task {task_id}: {marker_err}")
+
+
 def mark_task_title_done(tasklist: str, task_id: str, title: str, notes: str | None = None) -> bool:
     """Appends ' DONE' to the Google Task's title after it's been successfully synced.
     If `notes` is not None, it's included in the same patch call (single combined gws
     call) so the Obsidian/Help answer lands atomically with the DONE rename.
 
-    Never raises - returns True on success, False on failure. The Walmart/Todoist routes
-    treat the patch as cosmetic and ignore the result; the Help/Obsidian routes carry the
-    answer in `notes`, so for them a False means the answer was NOT persisted and the
-    caller must leave the task unseen for a later retry."""
+    Returns True on success, False on an ordinary (non-auth) failure. Raises GwsAuthError
+    on an auth/permissions failure, after a best-effort attempt to mark the task itself
+    with "- gws auth needed" - see GwsAuthError's docstring for why this one case
+    propagates instead of returning False like every other failure here."""
     new_title = f"{title} DONE"
     params = {"tasklist": tasklist, "task": task_id}
     body = {"title": new_title}
@@ -915,9 +953,28 @@ def mark_task_title_done(tasklist: str, task_id: str, title: str, notes: str | N
         logger.warning(f"Timed out after {CLI_TIMEOUT_SECONDS}s marking task {task_id} done in title/notes.")
         return False
     except subprocess.CalledProcessError as e:
+        reason = _get_error_reason(e)
         err_msg = _parse_error_message(e)
+        if reason in ("authError", "insufficientPermissions"):
+            logger.error(f"GWS auth needed while marking task {task_id} done: {err_msg}")
+            _mark_gws_auth_needed(tasklist, task_id, title)
+            raise GwsAuthError(
+                f"GWS auth needed. Run `gws auth login --services tasks` manually, then retry. ({err_msg})"
+            ) from e
         logger.warning(f"Failed to mark task {task_id} done in title/notes: {err_msg}")
         return False
+
+
+def _clean_task_title(task: dict) -> str:
+    """Task title, trimmed, with any trailing GWS_AUTH_MARKER_SUFFIX stripped.
+
+    A task can reach here still carrying a marker from a prior best-effort
+    _mark_gws_auth_needed() patch (load-bearing routes leave the task unseen after that,
+    so a later poll re-reads the same title) - without stripping it, "help - gws auth
+    needed" fails HELP_TRIGGER's whole-title match and falls through to Todoist, and an
+    Obsidian question carries the junk into the billed claude -p call.
+    """
+    return GWS_AUTH_MARKER_PATTERN.sub("", (task.get("title") or "").strip()).strip()
 
 
 def sync(tasklist: str = TASKLIST) -> int:
@@ -937,8 +994,8 @@ def sync(tasklist: str = TASKLIST) -> int:
         unseen_todoist_tasks = [
             t for t in tasks
             if t.get("id") not in seen
-            and (t.get("title") or "").strip()
-            and classify_route((t.get("title") or "").strip()) == "todoist"
+            and _clean_task_title(t)
+            and classify_route(_clean_task_title(t)) == "todoist"
         ]
 
         todoist_cache = {}
@@ -947,7 +1004,7 @@ def sync(tasklist: str = TASKLIST) -> int:
 
         for task in tasks:
             tid = task.get("id")
-            title = (task.get("title") or "").strip()
+            title = _clean_task_title(task)
             if not title:
                 logger.info(f"Skipping task with empty title (ID: {tid})")
                 continue
@@ -960,6 +1017,7 @@ def sync(tasklist: str = TASKLIST) -> int:
             # the next poll retries it, and the remaining tasks still get processed.
             try:
                 notes_for_done = None  # only the Obsidian and Help branches set this
+                cosmetic_notes = None  # only the Walmart no-action case sets this
                 route = classify_route(title)
                 if route == "help":
                     notes = (task.get("notes") or "").strip()
@@ -979,9 +1037,26 @@ def sync(tasklist: str = TASKLIST) -> int:
                         name, quantity = parse_item_quantity(raw_item)
                         items.extend([name] * quantity)
                     logger.info(f"Task matches Walmart trigger. Routing {items} to Walmart cart.")
-                    add_to_cart(items)
-                    for item in items:
+                    no_action = add_to_cart(items)
+                    added_items = list(items)
+                    for item, _ in no_action:
+                        added_items.remove(item)
+                    for item in added_items:
                         print(f"  [walmart] {item}")
+                    if no_action:
+                        # Cosmetic, not load-bearing: unlike Help/Obsidian, retrying this patch
+                        # by leaving the task unseen would re-run add_to_cart() on the next poll
+                        # and double-cart whatever DID succeed in this batch. A dropped note on a
+                        # rare patch failure is strictly better than a silent duplicate purchase.
+                        no_action_text = "\n".join(f"- {item}: {reason}" for item, reason in no_action)
+                        cosmetic_notes = build_updated_notes(
+                            (task.get("notes") or "").strip(),
+                            no_action_text,
+                            WALMART_NO_ACTION_HEADER,
+                            WALMART_NO_ACTION_HEADER_BARE,
+                        )
+                        for item, reason in no_action:
+                            print(f"  [walmart] no action on '{item}': {reason}")
                 elif route == "obsidian":
                     notes = (task.get("notes") or "").strip()
                     title_question = extract_obsidian_question(title)
@@ -1022,7 +1097,20 @@ def sync(tasklist: str = TASKLIST) -> int:
                 else:
                     # Cosmetic rename only - the Walmart/Todoist work is already done, so a
                     # failure here must not un-see the task and cause a duplicate push.
-                    mark_task_title_done(tasklist, tid, title)
+                    try:
+                        if cosmetic_notes is not None:
+                            mark_task_title_done(tasklist, tid, title, notes=cosmetic_notes)
+                        else:
+                            mark_task_title_done(tasklist, tid, title)
+                    except GwsAuthError:
+                        # The push already happened; mark seen before the abort below so a
+                        # later poll (once auth is fixed) doesn't re-cart/re-push it.
+                        seen.add(tid)
+                        save_seen(seen)
+                        raise
+            except GwsAuthError:
+                logger.error(f"Aborting run: GWS auth needed (hit while processing task '{title}', ID: {tid}).")
+                raise
             except Exception as e:
                 logger.exception(f"Failed to process task '{title}' (ID: {tid}); leaving unseen for a later poll.")
                 print(f"  [error] {title}: {e}")

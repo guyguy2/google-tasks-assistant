@@ -25,8 +25,8 @@ osascript ~/dev/automation/claude-chrome-walmart/walmart_cart.applescript "hawai
 The script will, per item:
 1. Open a new tab in the user's existing Chrome window at the Walmart search results page (reuses whatever Walmart login session is already active in that browser)
 2. Wait for the page to load
-3. Run `walmart_pick_and_click.js` in the tab (via `openssl base64` + `eval(atob(...))`, to sidestep AppleScript string-escaping) to find the product with the highest "Bought X+ times" badge
-4. Click that product's "Add to cart" button (falls back to the first "Add to cart" button if no badge is found)
+3. Run `walmart_pick_and_click.js` in the tab (via `openssl base64` + `eval(atob(...))`, to sidestep AppleScript string-escaping) to find the product with the highest "Bought X+ times" badge, falling back to the first search result in page order if no badge is found
+4. Click that product's "Add to cart" button — but only if its own text (or the badge's product name) plausibly contains every significant word of the searched item. If nothing on the page clears that bar (most often: the item is out of stock and only unrelated recommended products have working "Add to cart" buttons), it clicks nothing and reports `NOMATCH` instead of guessing at a substitute.
 
 ## One-Time Setup
 
@@ -47,7 +47,14 @@ The script prints a final report to stdout, one block per item, then a summary l
 0/1 items added to cart.
 ```
 
-or on failure:
+or when nothing on the search results page was a confident match for the item (most often out of stock — see step 4 above):
+
+```
+[item]
+  NO ACTION: no matching item found in search results
+```
+
+or on a genuine failure:
 
 ```
 [item]
@@ -77,5 +84,6 @@ Some items have preferred specific product names to search for:
 - Do NOT use MCP browser tools (`mcp__claude-in-chrome__*`) for this task — use the AppleScript, it drives the user's actual daily-driver Chrome directly.
 - Each run opens a new tab per item and leaves it open — it does not close tabs after adding to cart.
 - The "Bought X+ times" badge is bucketed/capped (e.g. always "5+", not an exact count) and only appears on items tied to the user's own purchase history, not a site-wide popularity metric. When multiple candidates tie at the same bucket, the first one found in page order wins — this is a known precision limit, accepted as good enough.
+- The script never clicks a product unrelated to what was searched, even as a fallback — every candidate (badge or plain search result) must contain every significant word of the search term. If the actual item is out of stock and nothing else on the page qualifies, it reports `NOMATCH` and adds nothing rather than guessing at a substitute.
 - If a CAPTCHA or sign-in wall is reported in the script output, stop and notify the user.
 - Legacy fallback: `walmart_cart.py` (CloakBrowser/Playwright, separate stealth browser + persistent profile at `~/.walmart-cloak-profile`) still exists in this directory but is no longer the default — only use it if the AppleScript approach is unavailable (e.g. Chrome not installed, running headless/remote).

@@ -11,6 +11,13 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 import assistant
 
 
+def walmart_stdout(results):
+    """Builds AppleScript-shaped stdout carrying one RESULT|STATUS|detail line per item,
+    matching what add_to_cart()'s WALMART_RESULT_LINE_PATTERN parses. `results` is a list
+    of (status, detail) tuples in item order, e.g. [("OK", "Add to cart Milk")]."""
+    return "".join(f"RESULT|{status}|{detail}\n" for status, detail in results)
+
+
 class TestAssistant(unittest.TestCase):
 
     def setUp(self):
@@ -256,12 +263,11 @@ class TestAssistant(unittest.TestCase):
         self.assertEqual(params_arg["tasklist"], "test_list")
 
     @patch("subprocess.run")
-    @patch("sys.stdout.isatty")
-    def test_fetch_tasks_auth_non_tty(self, mock_isatty, mock_run):
+    def test_fetch_tasks_auth_failure_fails_fast(self, mock_run):
         import subprocess
-        mock_isatty.return_value = False
 
-        # Configure subprocess.run to raise CalledProcessError on tasks list
+        # No interactive `gws auth login` attempt: fails fast on the first auth error,
+        # regardless of TTY - a launchd run has no TTY for the OAuth consent flow.
         err_json = json.dumps({"error": {"reason": "authError", "message": "Auth fail"}})
         e = subprocess.CalledProcessError(1, "gws tasks list", output=err_json)
         mock_run.side_effect = e
@@ -269,8 +275,8 @@ class TestAssistant(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm:
             assistant.fetch_tasks()
 
-        self.assertIn("GWS auth issue. Run `gws auth login --services tasks` manually", str(cm.exception))
-        self.mock_logger.error.assert_called_with("Authentication required, but running in a non-interactive shell (no TTY). Cannot prompt for login.")
+        self.assertIn("GWS auth needed. Run `gws auth login --services tasks` manually", str(cm.exception))
+        mock_run.assert_called_once()
 
     @patch("subprocess.run")
     def test_fetch_tasks_single_page(self, mock_run):
@@ -317,33 +323,10 @@ class TestAssistant(unittest.TestCase):
         self.assertEqual(params_call2["pageToken"], "page2_token")
 
     @patch("subprocess.run")
-    @patch("sys.stdout.isatty")
-    def test_fetch_tasks_auth_recovery_interactive(self, mock_isatty, mock_run):
+    def test_fetch_tasks_auth_failure_mid_pagination_aborts(self, mock_run):
+        # A token expiring between pages must abort the whole run, not attempt a
+        # re-login or resume: no TTY exists to complete OAuth consent under launchd.
         import subprocess
-        mock_isatty.return_value = True
-
-        err_json = json.dumps({"error": {"reason": "authError", "message": "Token expired"}})
-        auth_err = subprocess.CalledProcessError(1, "gws tasks list", output=err_json)
-        login_res = MagicMock(returncode=0)
-        success_res = MagicMock(stdout=json.dumps({"items": [{"id": "t1", "title": "Task 1"}]}))
-
-        mock_run.side_effect = [auth_err, login_res, success_res]
-
-        tasks = assistant.fetch_tasks("test_list")
-        self.assertEqual(len(tasks), 1)
-        self.assertEqual(tasks[0]["id"], "t1")
-        self.assertEqual(mock_run.call_count, 3)
-
-        login_cmd = mock_run.call_args_list[1][0][0]
-        self.assertEqual(login_cmd[:4], ["gws", "auth", "login", "--services"])
-
-    @patch("subprocess.run")
-    @patch("sys.stdout.isatty")
-    def test_fetch_tasks_reauth_mid_pagination_resumes_same_page(self, mock_isatty, mock_run):
-        # A token expiring between pages must resume at the same pageToken: restarting
-        # would re-read page 1, and dropping the token would lose every later page.
-        import subprocess
-        mock_isatty.return_value = True
 
         page1 = MagicMock(stdout=json.dumps({
             "items": [{"id": "t1", "title": "Task 1"}],
@@ -351,19 +334,14 @@ class TestAssistant(unittest.TestCase):
         }))
         err_json = json.dumps({"error": {"reason": "authError", "message": "Token expired"}})
         auth_err = subprocess.CalledProcessError(1, "gws tasks list", output=err_json)
-        login_res = MagicMock(returncode=0)
-        page2 = MagicMock(stdout=json.dumps({"items": [{"id": "t2", "title": "Task 2"}]}))
 
-        mock_run.side_effect = [page1, auth_err, login_res, page2]
+        mock_run.side_effect = [page1, auth_err]
 
-        tasks = assistant.fetch_tasks("test_list")
+        with self.assertRaises(SystemExit) as cm:
+            assistant.fetch_tasks("test_list")
 
-        self.assertEqual([t["id"] for t in tasks], ["t1", "t2"])
-        # The failed page-2 call and its post-login retry both carry page 1's token
-        failed_params = json.loads(mock_run.call_args_list[1][0][0][5])
-        retry_params = json.loads(mock_run.call_args_list[3][0][0][5])
-        self.assertEqual(failed_params["pageToken"], "page2_token")
-        self.assertEqual(retry_params["pageToken"], "page2_token")
+        self.assertIn("GWS auth needed. Run `gws auth login --services tasks` manually", str(cm.exception))
+        self.assertEqual(mock_run.call_count, 2)
 
     @patch("subprocess.run")
     def test_send_to_todoist_no_cache_creates(self, mock_run):
@@ -408,8 +386,13 @@ class TestAssistant(unittest.TestCase):
 
     @patch("subprocess.run")
     def test_add_to_cart_success_first_try(self, mock_run):
-        mock_run.return_value = MagicMock(returncode=0, stdout="2/2 items added to cart.\n", stderr="")
-        assistant.add_to_cart(["apples", "bananas"])
+        mock_run.return_value = MagicMock(
+            returncode=0,
+            stdout=walmart_stdout([("OK", "Add to cart Apples"), ("OK", "Add to cart Bananas")]),
+            stderr="",
+        )
+        result = assistant.add_to_cart(["apples", "bananas"])
+        self.assertEqual(result, [])
         mock_run.assert_called_once_with(
             ["osascript", assistant.WALMART_SCRIPT, "apples", "bananas"],
             capture_output=True,
@@ -422,21 +405,51 @@ class TestAssistant(unittest.TestCase):
         import subprocess
         mock_run.side_effect = [
             subprocess.TimeoutExpired(cmd="osascript", timeout=assistant.WALMART_TIMEOUT_SECONDS),
-            MagicMock(returncode=0, stdout="1/1 items added to cart.\n", stderr=""),
+            MagicMock(returncode=0, stdout=walmart_stdout([("OK", "Add to cart Milk")]), stderr=""),
         ]
-        assistant.add_to_cart(["milk"])
+        result = assistant.add_to_cart(["milk"])
+        self.assertEqual(result, [])
         self.assertEqual(mock_run.call_count, 2)
 
     @patch("subprocess.run")
-    def test_add_to_cart_retries_on_partial_failure_then_gives_up(self, mock_run):
-        mock_run.return_value = MagicMock(returncode=0, stdout="0/3 items added to cart.\n", stderr="")
+    def test_add_to_cart_no_action_on_out_of_stock_item_does_not_retry(self, mock_run):
+        # A NOMATCH item (e.g. out of stock, no confident match on the search results
+        # page) is a terminal outcome, not a transient failure - the picker deliberately
+        # took no action rather than clicking an unrelated product, and retrying won't
+        # restock a shelf, so the batch must not be retried.
+        mock_run.return_value = MagicMock(
+            returncode=0,
+            stdout=walmart_stdout([
+                ("OK", "Add to cart Milk"),
+                ("NOMATCH", "no matching item found in search results"),
+            ]),
+            stderr="",
+        )
+        result = assistant.add_to_cart(["milk", "yogurt"])
+        self.assertEqual(result, [("yogurt", "no matching item found in search results")])
+        self.assertEqual(mock_run.call_count, 1)
+
+    @patch("subprocess.run")
+    def test_add_to_cart_retries_on_genuine_failure_then_gives_up(self, mock_run):
+        # A genuine per-item failure (CAPTCHA, sign-in wall, script error) alongside a
+        # NOMATCH must still retry the whole batch and eventually raise - only NOMATCH
+        # on its own is terminal.
+        mock_run.return_value = MagicMock(
+            returncode=0,
+            stdout=walmart_stdout([
+                ("OK", "Add to cart A"),
+                ("FAIL", "no add-to-cart button found"),
+                ("NOMATCH", "no matching item found in search results"),
+            ]),
+            stderr="",
+        )
         with self.assertRaises(RuntimeError):
             assistant.add_to_cart(["a", "b", "c"])
         self.assertEqual(mock_run.call_count, assistant.WALMART_MAX_ATTEMPTS)
 
     @patch("subprocess.run")
     def test_add_to_cart_retries_on_unparseable_output_then_gives_up(self, mock_run):
-        # A zero exit with output that doesn't match WALMART_RESULT_PATTERN (e.g. the
+        # A zero exit with output that doesn't match WALMART_RESULT_LINE_PATTERN (e.g. the
         # AppleScript's output format drifted, or stdout was empty) must be treated as
         # a failed attempt, not silently accepted as success.
         mock_run.return_value = MagicMock(returncode=0, stdout="unexpected output format\n", stderr="")
@@ -467,7 +480,7 @@ class TestAssistant(unittest.TestCase):
         # elapsed is way beyond the timeout budget, so the result must be distrusted
         # and retried. Second attempt has normal elapsed time and succeeds.
         mock_time.side_effect = [0, 20000, 20000, 20005]
-        mock_run.return_value = MagicMock(returncode=0, stdout="1/1 items added to cart.\n", stderr="")
+        mock_run.return_value = MagicMock(returncode=0, stdout=walmart_stdout([("OK", "Add to cart Milk")]), stderr="")
         assistant.add_to_cart(["milk"])
         self.assertEqual(mock_run.call_count, 2)
 
@@ -475,7 +488,7 @@ class TestAssistant(unittest.TestCase):
     @patch("assistant.time.time")
     def test_add_to_cart_gives_up_if_wall_clock_exceeded_every_attempt(self, mock_time, mock_run):
         mock_time.side_effect = [0, 20000] * assistant.WALMART_MAX_ATTEMPTS
-        mock_run.return_value = MagicMock(returncode=0, stdout="1/1 items added to cart.\n", stderr="")
+        mock_run.return_value = MagicMock(returncode=0, stdout=walmart_stdout([("OK", "Add to cart Milk")]), stderr="")
         with self.assertRaises(RuntimeError):
             assistant.add_to_cart(["milk"])
         self.assertEqual(mock_run.call_count, assistant.WALMART_MAX_ATTEMPTS)
@@ -499,6 +512,35 @@ class TestAssistant(unittest.TestCase):
         # Should not raise - rename is best-effort and shouldn't fail an otherwise-successful sync
         assistant.mark_task_title_done("list123", "task456", "Walmart.")
         self.mock_logger.warning.assert_called()
+
+    @patch("subprocess.run")
+    def test_mark_task_title_done_raises_gws_auth_error_on_auth_failure(self, mock_run):
+        import subprocess
+        err_json = json.dumps({"error": {"reason": "authError", "message": "Token expired"}})
+        auth_err = subprocess.CalledProcessError(1, "gws", stderr=err_json)
+        marker_res = MagicMock(returncode=0)
+        mock_run.side_effect = [auth_err, marker_res]
+
+        with self.assertRaises(assistant.GwsAuthError):
+            assistant.mark_task_title_done("list123", "task456", "Walmart.")
+
+        # A best-effort marker patch is attempted, separate from the failed call
+        self.assertEqual(mock_run.call_count, 2)
+        marker_args = mock_run.call_args_list[1][0][0]
+        marker_body = json.loads(marker_args[marker_args.index("--json") + 1])
+        self.assertEqual(marker_body, {"title": "Walmart. - gws auth needed"})
+
+    @patch("subprocess.run")
+    def test_mark_task_title_done_auth_error_marker_failure_is_swallowed(self, mock_run):
+        import subprocess
+        err_json = json.dumps({"error": {"reason": "authError", "message": "Token expired"}})
+        auth_err = subprocess.CalledProcessError(1, "gws", stderr=err_json)
+        marker_err = subprocess.CalledProcessError(1, "gws", stderr="also broken")
+        mock_run.side_effect = [auth_err, marker_err]
+
+        # The best-effort marker attempt failing too must not mask GwsAuthError
+        with self.assertRaises(assistant.GwsAuthError):
+            assistant.mark_task_title_done("list123", "task456", "Walmart.")
 
     @patch("assistant.mark_task_title_done")
     @patch("assistant.fetch_todoist_tasks")
@@ -547,6 +589,7 @@ class TestAssistant(unittest.TestCase):
 
         # Configure mocked pre-fetch to return empty dict
         mock_fetch_td.return_value = {}
+        mock_add.return_value = []
 
         # Seed the seen set
         assistant.save_seen({"task_seen"})
@@ -582,6 +625,7 @@ class TestAssistant(unittest.TestCase):
             {"id": "task_notes", "title": "Walmart.", "notes": "milk\nbread"},
         ]
         mock_fetch_td.return_value = {}
+        mock_add.return_value = []
 
         assistant.sync()
 
@@ -597,6 +641,7 @@ class TestAssistant(unittest.TestCase):
             {"id": "task_both", "title": "Walmart Cart. Activia, gogurt", "notes": "cornflakes"},
         ]
         mock_fetch_td.return_value = {}
+        mock_add.return_value = []
 
         assistant.sync()
 
@@ -611,6 +656,7 @@ class TestAssistant(unittest.TestCase):
             {"id": "task_qty", "title": "Walmart: 5 yogurts and 2 milk", "notes": ""},
         ]
         mock_fetch_td.return_value = {}
+        mock_add.return_value = []
 
         assistant.sync()
 
@@ -625,10 +671,61 @@ class TestAssistant(unittest.TestCase):
             {"id": "task_qty_high", "title": "Walmart: 12 yogurts", "notes": ""},
         ]
         mock_fetch_td.return_value = {}
+        mock_add.return_value = []
 
         assistant.sync()
 
         mock_add.assert_called_once_with(["yogurts"] * assistant.WALMART_MAX_QUANTITY)
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.add_to_cart")
+    def test_sync_walmart_out_of_stock_writes_no_action_note_and_marks_done(
+        self, mock_add, mock_fetch, mock_fetch_td, mock_mark_done
+    ):
+        # The item was out of stock, so add_to_cart() reports it as a no-action item
+        # instead of clicking an unrelated substitute. The task must still be marked
+        # done (nothing left to retry), with a note explaining why nothing was added -
+        # not silently dropped and not routed through the load-bearing notes_for_done
+        # path (that would risk double-carting a mixed batch on a rare patch failure).
+        mock_fetch.return_value = [
+            {"id": "task_oos", "title": "walmart. yoplait yogurt 15g protein"},
+        ]
+        mock_fetch_td.return_value = {}
+        mock_add.return_value = [("yoplait yogurt 15g protein", "no matching item found in search results")]
+
+        assistant.sync()
+
+        mock_mark_done.assert_called_once_with(
+            assistant.TASKLIST,
+            "task_oos",
+            "walmart. yoplait yogurt 15g protein",
+            notes=assistant.WALMART_NO_ACTION_HEADER_BARE
+            + "- yoplait yogurt 15g protein: no matching item found in search results",
+        )
+        self.assertIn("task_oos", assistant.load_seen())
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.add_to_cart")
+    def test_sync_walmart_partial_no_action_still_marks_seen_on_notes_failure(
+        self, mock_add, mock_fetch, mock_fetch_td, mock_mark_done
+    ):
+        # Unlike Help/Obsidian, a failed notes patch here must NOT leave the task unseen:
+        # milk was already added to the real cart, and re-running add_to_cart() on a
+        # later poll would add it a second time.
+        mock_fetch.return_value = [
+            {"id": "task_mixed", "title": "Walmart: milk and yogurt"},
+        ]
+        mock_fetch_td.return_value = {}
+        mock_add.return_value = [("yogurt", "no matching item found in search results")]
+        mock_mark_done.return_value = False
+
+        assistant.sync()
+
+        self.assertIn("task_mixed", assistant.load_seen())
 
     def test_parse_item_quantity(self):
         cases = [
@@ -717,6 +814,42 @@ class TestAssistant(unittest.TestCase):
         self.assertEqual(assistant.strip_todoist_prefix("Call Bob"), "Call Bob")
         # No separator: not an escape prefix, so the title is left alone
         self.assertEqual(assistant.strip_todoist_prefix("Todoist backlog grooming"), "Todoist backlog grooming")
+
+    def test_clean_task_title_strips_gws_auth_marker(self):
+        # A trailing marker from a prior best-effort _mark_gws_auth_needed() patch must not
+        # survive into routing/extraction on a later poll.
+        self.assertEqual(
+            assistant._clean_task_title({"title": "help - gws auth needed"}), "help"
+        )
+        self.assertEqual(
+            assistant._clean_task_title({"title": "Obsidian: what's up? - gws auth needed"}),
+            "Obsidian: what's up?",
+        )
+        # Only a single trailing occurrence is stripped, so a flapping-auth run doesn't
+        # need the marker to pile up to be handled - one strip per poll is enough.
+        self.assertEqual(
+            assistant._clean_task_title({"title": "Call Bob - gws auth needed - gws auth needed"}),
+            "Call Bob - gws auth needed",
+        )
+        # No marker present: title passes through unchanged (besides normal trimming)
+        self.assertEqual(assistant._clean_task_title({"title": "  Call Bob  "}), "Call Bob")
+        self.assertEqual(assistant._clean_task_title({}), "")
+
+    def test_clean_task_title_marker_does_not_break_help_or_obsidian_routing(self):
+        # Regression: a marked Help title used to fail HELP_TRIGGER's whole-title match and
+        # silently fall through to Todoist; a marked Obsidian title carried the junk into a
+        # billed claude -p call. Both must route/extract exactly as if unmarked.
+        marked_help = assistant._clean_task_title({"title": "help - gws auth needed"})
+        self.assertEqual(assistant.classify_route(marked_help), "help")
+
+        marked_obsidian_title = assistant._clean_task_title(
+            {"title": "Obsidian: what did I write about X? - gws auth needed"}
+        )
+        self.assertEqual(assistant.classify_route(marked_obsidian_title), "obsidian")
+        self.assertEqual(
+            assistant.extract_obsidian_question(marked_obsidian_title),
+            "what did I write about X?",
+        )
 
     def test_split_items(self):
         cases = [
@@ -1000,6 +1133,39 @@ class TestAssistant(unittest.TestCase):
     @patch("assistant.fetch_todoist_tasks")
     @patch("assistant.fetch_tasks")
     @patch("assistant.ask_obsidian")
+    def test_sync_retries_marked_obsidian_task_with_clean_question(self, mock_ask, mock_fetch, mock_fetch_td, mock_mark_done):
+        # A task left unseen after a prior GwsAuthError carries the "- gws auth needed"
+        # marker on retry - the question sent to claude -p must not include it.
+        mock_fetch.return_value = [
+            {"id": "task_obsidian", "title": "Obsidian: what did I write about X? - gws auth needed"},
+        ]
+        mock_fetch_td.return_value = {}
+        mock_ask.return_value = "the answer"
+
+        assistant.sync()
+
+        mock_ask.assert_called_once_with("what did I write about X?")
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    def test_sync_retries_marked_help_task_as_help_not_todoist(self, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_help", "title": "help - gws auth needed"},
+        ]
+        mock_fetch_td.return_value = {}
+
+        assistant.sync()
+
+        # Regression: without stripping the marker this fails HELP_TRIGGER's whole-title
+        # match and falls through to Todoist instead.
+        notes_arg = mock_mark_done.call_args[1]["notes"]
+        self.assertIn("Here's what you can ask me", notes_arg)
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.ask_obsidian")
     def test_sync_does_not_prefetch_todoist_when_only_obsidian_tasks_present(self, mock_ask, mock_fetch, mock_fetch_td, mock_mark_done):
         mock_fetch.return_value = [
             {"id": "task_obsidian", "title": "Obsidian: what's up"},
@@ -1020,6 +1186,7 @@ class TestAssistant(unittest.TestCase):
             {"id": "task_both", "title": "add obsidian book to walmart cart"},
         ]
         mock_fetch_td.return_value = {}
+        mock_add.return_value = []
 
         assistant.sync()
 
@@ -1170,6 +1337,47 @@ class TestAssistant(unittest.TestCase):
     @patch("assistant.mark_task_title_done")
     @patch("assistant.fetch_todoist_tasks")
     @patch("assistant.fetch_tasks")
+    @patch("assistant.send_to_todoist")
+    def test_sync_marks_todoist_task_seen_before_aborting_on_gws_auth_error(
+        self, mock_send, mock_fetch, mock_fetch_td, mock_mark_done
+    ):
+        # Cosmetic patch call: the Todoist push already happened, so it must be marked seen
+        # before the run aborts - otherwise a later poll (once auth is fixed) re-pushes it.
+        mock_fetch.return_value = [
+            {"id": "task_todoist", "title": "Call Bob"},
+        ]
+        mock_fetch_td.return_value = {}
+        mock_mark_done.side_effect = assistant.GwsAuthError("GWS auth needed.")
+
+        with self.assertRaises(assistant.GwsAuthError):
+            assistant.sync()
+
+        mock_send.assert_called_once()
+        self.assertIn("task_todoist", assistant.load_seen())
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.ask_obsidian")
+    def test_sync_leaves_obsidian_task_unseen_when_aborting_on_gws_auth_error(
+        self, mock_ask, mock_fetch, mock_fetch_td, mock_mark_done
+    ):
+        # Load-bearing patch call: the answer was never persisted, so the task must stay
+        # unseen for a later poll to redo it once auth is fixed.
+        mock_fetch.return_value = [
+            {"id": "task_obsidian", "title": "Obsidian: what did I write about X?"},
+        ]
+        mock_ask.return_value = "the answer"
+        mock_mark_done.side_effect = assistant.GwsAuthError("GWS auth needed.")
+
+        with self.assertRaises(assistant.GwsAuthError):
+            assistant.sync()
+
+        self.assertNotIn("task_obsidian", assistant.load_seen())
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
     @patch("subprocess.run")
     def test_sync_duplicate_titles_in_one_batch_do_not_update_a_placeholder_id(
         self, mock_run, mock_fetch, mock_fetch_td, mock_mark_done
@@ -1225,6 +1433,7 @@ class TestAssistant(unittest.TestCase):
         mock_fetch.return_value = [
             {"id": "task_walmart", "title": "Walmart: milk"},
         ]
+        mock_add.return_value = []
 
         assistant.sync()
 
@@ -1302,6 +1511,7 @@ class TestAssistant(unittest.TestCase):
         self.assertEqual(assistant.sync(), 1)
 
         mock_add.side_effect = None
+        mock_add.return_value = []
         assistant.save_seen(set())
         self.assertEqual(assistant.sync(), 0)
 
