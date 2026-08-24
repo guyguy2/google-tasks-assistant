@@ -1,3 +1,4 @@
+import contextlib
 import unittest
 from unittest.mock import patch, MagicMock
 import json
@@ -37,10 +38,19 @@ class TestAssistant(unittest.TestCase):
         self.logger_patcher = patch("assistant.logger")
         self.mock_logger = self.logger_patcher.start()
 
+        # sync() checks gws auth up front; default to "already verified" so the rest of
+        # the sync tests don't need to know about it. Tests exercising _check_gws_auth
+        # itself stop this patcher first.
+        self.gws_auth_patcher = patch("assistant._check_gws_auth")
+        self.mock_check_gws_auth = self.gws_auth_patcher.start()
+
     def tearDown(self):
         self.state_file_patcher.stop()
         self.logs_patcher.stop()
         self.logger_patcher.stop()
+        # Tests exercising the real _check_gws_auth stop this patcher themselves first.
+        with contextlib.suppress(RuntimeError):
+            self.gws_auth_patcher.stop()
         self.test_dir.cleanup()
 
     def test_load_seen_missing_file(self):
@@ -342,6 +352,54 @@ class TestAssistant(unittest.TestCase):
 
         self.assertIn("GWS auth needed. Run `gws auth login --services tasks` manually", str(cm.exception))
         self.assertEqual(mock_run.call_count, 2)
+
+    @patch("subprocess.run")
+    def test_check_gws_auth_valid_token_passes(self, mock_run):
+        self.gws_auth_patcher.stop()
+        mock_result = MagicMock()
+        mock_result.stdout = json.dumps({"token_valid": True, "user": "user@example.com", "scope_count": 13})
+        mock_run.return_value = mock_result
+
+        assistant._check_gws_auth()  # must not raise
+
+        mock_run.assert_called_once()
+        self.assertEqual(mock_run.call_args[0][0], ["gws", "auth", "status"])
+
+    @patch("subprocess.run")
+    def test_check_gws_auth_invalid_token_fails_fast(self, mock_run):
+        self.gws_auth_patcher.stop()
+        mock_result = MagicMock()
+        mock_result.stdout = json.dumps({"token_valid": False, "user": "user@example.com"})
+        mock_run.return_value = mock_result
+
+        with self.assertRaises(SystemExit) as cm:
+            assistant._check_gws_auth()
+
+        self.assertIn("GWS auth needed. Run `gws auth login --services tasks` manually", str(cm.exception))
+
+    @patch("subprocess.run")
+    def test_check_gws_auth_command_failure_fails_fast(self, mock_run):
+        import subprocess
+
+        self.gws_auth_patcher.stop()
+        err_json = json.dumps({"error": {"reason": "authError", "message": "No credentials"}})
+        mock_run.side_effect = subprocess.CalledProcessError(1, "gws auth status", output=err_json)
+
+        with self.assertRaises(SystemExit) as cm:
+            assistant._check_gws_auth()
+
+        self.assertIn("GWS auth needed. Run `gws auth login --services tasks` manually", str(cm.exception))
+
+    @patch("assistant.fetch_tasks")
+    def test_sync_aborts_before_fetching_tasks_when_auth_invalid(self, mock_fetch):
+        # sync() must verify auth before it does anything else - fetch_tasks() must
+        # never even be called once _check_gws_auth decides the token is dead.
+        self.mock_check_gws_auth.side_effect = SystemExit("GWS auth needed.")
+
+        with self.assertRaises(SystemExit):
+            assistant.sync()
+
+        mock_fetch.assert_not_called()
 
     @patch("subprocess.run")
     def test_send_to_todoist_no_cache_creates(self, mock_run):
@@ -798,8 +856,26 @@ class TestAssistant(unittest.TestCase):
             # Obsidian false positives - these used to bill a claude -p call.
             ("buy obsidian polish stone", "todoist"),
             ("what's the deal with obsidian sync conflicts", "todoist"),
+            # Terminal / Shell: prefixes and bare keywords
+            ("sh: git status", "terminal"),
+            ("sh - ls -la", "terminal"),
+            ("bash: echo hello", "terminal"),
+            ("terminal: uptime", "terminal"),
+            ("cmd: df -h", "terminal"),
+            ("run: uv run pytest", "terminal"),
+            ("Terminal", "terminal"),
+            ("Terminal.", "terminal"),
+            ("sh", "terminal"),
+            ("bash", "terminal"),
+            ("cmd", "terminal"),
+            ("run", "terminal"),
+            ("run:", "terminal"),
+            # Terminal false positives - these must route to Todoist.
+            ("Run 5 miles tomorrow", "todoist"),
+            ("Airport terminal 2", "todoist"),
             # Help, and the escape hatch.
             ("help", "help"),
+            ("Todoist: sh: git status", "todoist"),
             ("Todoist: read Walmart earnings report", "todoist"),
             ("Todoist: ask obsidian about X", "todoist"),
             ("Call Bob", "todoist"),
@@ -915,6 +991,73 @@ class TestAssistant(unittest.TestCase):
         for title, expected in cases:
             with self.subTest(title=title):
                 self.assertEqual(assistant.extract_obsidian_question(title), expected)
+
+    def test_extract_terminal_command(self):
+        cases = [
+            ("sh: git status", "git status"),
+            ("sh - ls -la", "ls -la"),
+            ("bash: echo hello", "echo hello"),
+            ("terminal: uptime", "uptime"),
+            ("cmd: df -h", "df -h"),
+            ("run: uv run pytest", "uv run pytest"),
+            ("Terminal", ""),
+            ("Terminal.", ""),
+            ("sh", ""),
+            ("sh:", ""),
+            ("bash", ""),
+            ("cmd", ""),
+            ("run", ""),
+        ]
+        for title, expected in cases:
+            with self.subTest(title=title):
+                self.assertEqual(assistant.extract_terminal_command(title), expected)
+
+    @patch("subprocess.run")
+    def test_run_terminal_command_success_with_stdout(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout="total 0\n-rw-r--r-- file.txt", stderr="")
+        output = assistant.run_terminal_command("ls -la")
+        self.assertEqual(output, "total 0\n-rw-r--r-- file.txt")
+        mock_run.assert_called_once_with(
+            "ls -la",
+            shell=True,
+            capture_output=True,
+            text=True,
+            timeout=assistant.TERMINAL_TIMEOUT_SECONDS,
+        )
+
+    @patch("subprocess.run")
+    def test_run_terminal_command_empty_output(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        output = assistant.run_terminal_command("true")
+        self.assertEqual(output, "(no output)")
+
+    @patch("subprocess.run")
+    def test_run_terminal_command_with_stderr_and_nonzero_exit(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="cat: missing: No such file")
+        output = assistant.run_terminal_command("cat missing")
+        self.assertIn("stderr:\ncat: missing: No such file", output)
+        self.assertIn("(exit code: 1)", output)
+
+    @patch("subprocess.run")
+    def test_run_terminal_command_with_both_stdout_and_stderr(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=2, stdout="processing...", stderr="warning: slow")
+        output = assistant.run_terminal_command("some_cmd")
+        self.assertIn("processing...", output)
+        self.assertIn("stderr:\nwarning: slow", output)
+        self.assertIn("(exit code: 2)", output)
+
+    @patch("subprocess.run")
+    def test_run_terminal_command_timeout(self, mock_run):
+        import subprocess
+        mock_run.side_effect = subprocess.TimeoutExpired(cmd="sleep 200", timeout=120)
+        output = assistant.run_terminal_command("sleep 200", timeout=120)
+        self.assertEqual(output, "Command timed out after 120s")
+
+    @patch("subprocess.run")
+    def test_run_terminal_command_os_error(self, mock_run):
+        mock_run.side_effect = OSError("Permission denied")
+        output = assistant.run_terminal_command("bad_cmd")
+        self.assertIn("Command execution error: Permission denied", output)
 
     @patch("subprocess.run")
     def test_ask_obsidian_success(self, mock_run):
@@ -1262,6 +1405,110 @@ class TestAssistant(unittest.TestCase):
         assistant.sync()
 
         mock_fetch_td.assert_not_called()
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.run_terminal_command")
+    def test_sync_routes_terminal_task_from_title(self, mock_run_cmd, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_sh", "title": "sh: git status"},
+        ]
+        mock_fetch_td.return_value = {}
+        mock_run_cmd.return_value = "On branch main\nnothing to commit"
+
+        assistant.sync()
+
+        mock_run_cmd.assert_called_once_with("git status")
+        mock_mark_done.assert_called_once_with(
+            assistant.TASKLIST,
+            "task_sh",
+            "sh: git status",
+            notes="Terminal output:\nOn branch main\nnothing to commit",
+        )
+        self.assertIn("task_sh", assistant.load_seen())
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.run_terminal_command")
+    def test_sync_terminal_task_preserves_existing_notes(self, mock_run_cmd, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_sh", "title": "run: pytest", "notes": "run all tests"},
+        ]
+        mock_fetch_td.return_value = {}
+        mock_run_cmd.return_value = "3 passed"
+
+        assistant.sync()
+
+        mock_run_cmd.assert_called_once_with("pytest\nrun all tests")
+        notes_arg = mock_mark_done.call_args.kwargs["notes"]
+        self.assertEqual(notes_arg, "run all tests" + assistant.TERMINAL_ANSWER_HEADER + "3 passed")
+        self.assertIn("task_sh", assistant.load_seen())
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.run_terminal_command")
+    def test_sync_terminal_bare_title_runs_command_from_notes(self, mock_run_cmd, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_sh", "title": "Terminal", "notes": "uptime"},
+        ]
+        mock_fetch_td.return_value = {}
+        mock_run_cmd.return_value = "load averages: 1.20 1.15 1.10"
+
+        assistant.sync()
+
+        mock_run_cmd.assert_called_once_with("uptime")
+        notes_arg = mock_mark_done.call_args.kwargs["notes"]
+        self.assertEqual(notes_arg, "uptime" + assistant.TERMINAL_ANSWER_HEADER + "load averages: 1.20 1.15 1.10")
+        self.assertIn("task_sh", assistant.load_seen())
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.run_terminal_command")
+    def test_sync_terminal_bare_title_with_empty_notes_left_unseen(self, mock_run_cmd, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_empty", "title": "Terminal", "notes": ""},
+        ]
+        mock_fetch_td.return_value = {}
+
+        assistant.sync()
+
+        mock_run_cmd.assert_not_called()
+        mock_mark_done.assert_not_called()
+        self.assertNotIn("task_empty", assistant.load_seen())
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.run_terminal_command")
+    def test_sync_does_not_prefetch_todoist_when_only_terminal_tasks_present(self, mock_run_cmd, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_sh", "title": "sh: ls"},
+        ]
+        mock_run_cmd.return_value = "file.txt"
+
+        assistant.sync()
+
+        mock_fetch_td.assert_not_called()
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.run_terminal_command")
+    def test_sync_leaves_terminal_task_unseen_when_notes_write_fails(self, mock_run_cmd, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_sh", "title": "sh: ls"},
+        ]
+        mock_run_cmd.return_value = "file.txt"
+        mock_mark_done.return_value = False
+
+        assistant.sync()
+
+        mock_mark_done.assert_called_once()
+        self.assertNotIn("task_sh", assistant.load_seen())
 
     @patch("assistant.mark_task_title_done")
     @patch("assistant.fetch_todoist_tasks")

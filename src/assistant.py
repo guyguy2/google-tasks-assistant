@@ -151,6 +151,16 @@ OBSIDIAN_ANSWER_HEADER = "\n\n--- Obsidian answer ---\n"
 OBSIDIAN_ANSWER_HEADER_BARE = "Obsidian answer:\n"
 OBSIDIAN_TRUNCATION_SUFFIX = "\n...[truncated]"
 
+TERMINAL_TRIGGER = re.compile(
+    r"^\s*(?:sh|bash|terminal|cmd|run)\s*[:\-]\s*(.+)$"
+    r"|^\s*(?:terminal|sh|bash|cmd|run)\s*[:\-]?[?!.]*\s*$",
+    re.IGNORECASE
+)
+TERMINAL_BARE_LEFTOVERS = {"", "terminal", "sh", "bash", "cmd", "run"}
+TERMINAL_TIMEOUT_SECONDS = 120
+TERMINAL_ANSWER_HEADER = "\n\n--- Terminal output ---\n"
+TERMINAL_ANSWER_HEADER_BARE = "Terminal output:\n"
+
 # Escape hatch: an explicit "Todoist: " prefix forces the Todoist route and is stripped from
 # the created task's title. The anchored triggers above still can't tell "Walmart: milk" from
 # "Walmart earnings report", so this is the way to say "just make it a task".
@@ -164,6 +174,10 @@ HELP_ANSWER_HEADER = "\n\n--- Help ---\n"
 HELP_ANSWER_HEADER_BARE = ""  # HELP_TEXT is self-descriptive; no header needed when notes were empty
 HELP_TEXT = (
     "Here's what you can ask me:\n\n"
+    "Terminal / Shell - start the title with \"sh:\", \"bash:\", \"terminal:\",\n"
+    "  \"cmd:\", or \"run:\" (e.g. \"sh: git status\", \"run: uv run pytest\").\n"
+    "  Commands can also go in the notes with title \"Terminal\" or \"sh\".\n"
+    "  Output & exit code are appended to the task's notes.\n\n"
     "Walmart cart - start the title with \"walmart\", start it with a buying verb\n"
     "  and mention walmart, end it with \"at/on/from walmart\", or say\n"
     "  \"add ... to cart\".\n"
@@ -384,6 +398,47 @@ def _parse_error_message(e: subprocess.CalledProcessError) -> str:
     return _error_payload(e).get("message") or (e.stderr or e.stdout or str(e)).strip()
 
 
+def _check_gws_auth() -> None:
+    """Verifies gws can reach and authenticate before sync() touches Google Tasks at all,
+    via `gws auth status`'s `token_valid` field. This is a preflight check, up front -
+    the per-page/per-task auth handling elsewhere (_fetch_tasks_page, mark_task_title_done)
+    only reacts *after* a real API call has already failed. No interactive `gws auth
+    login` attempt here either, for the same reason as everywhere else: a launchd run has
+    no TTY for the OAuth consent flow, so an invalid/unreachable token fails fast instead.
+    """
+    try:
+        result = subprocess.run(
+            ["gws", "auth", "status"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=CLI_TIMEOUT_SECONDS,
+        )
+    except subprocess.CalledProcessError as e:
+        error_msg = _parse_error_message(e)
+        logger.error(f"gws auth status failed: {error_msg}")
+        sys.exit(
+            f"GWS auth needed. Run `gws auth login --services tasks` manually, then retry. ({error_msg})"
+        )
+    except subprocess.TimeoutExpired:
+        logger.error(f"gws auth status timed out after {CLI_TIMEOUT_SECONDS}s.")
+        sys.exit("gws auth status timed out; gws may be unreachable. Retry manually.")
+
+    try:
+        status = json.loads(result.stdout)
+    except json.JSONDecodeError as je:
+        logger.error(f"Failed to parse gws auth status JSON: {je}")
+        sys.exit(f"Error parsing gws auth status JSON: {je}")
+
+    if not status.get("token_valid"):
+        logger.error(f"GWS auth token invalid (user: {status.get('user')}).")
+        sys.exit("GWS auth needed. Run `gws auth login --services tasks` manually, then retry.")
+
+    logger.info(
+        f"GWS auth OK: authenticated as {status.get('user')} with {status.get('scope_count')} scope(s)."
+    )
+
+
 def _fetch_tasks_page(params: dict) -> subprocess.CompletedProcess:
     try:
         return _gws_tasks_list(params)
@@ -553,13 +608,15 @@ def send_to_todoist(title: str, due: str | None, notes: str | None = None, todoi
             raise
 
 def classify_route(title: str) -> str:
-    """Returns the route a task title takes: "todoist", "help", "walmart" or "obsidian".
+    """Returns the route a task title takes: "todoist", "help", "terminal", "walmart" or "obsidian".
     Single source of truth for both the sync() loop and its Todoist-prefetch filter -
     they must never disagree about where a task is going."""
     if TODOIST_TRIGGER.match(title):
         return "todoist"  # explicit escape hatch, checked first so it beats every trigger
     if HELP_TRIGGER.match(title):
         return "help"
+    if TERMINAL_TRIGGER.match(title):
+        return "terminal"
     if WALMART_TRIGGER.search(title):
         return "walmart"
     if OBSIDIAN_TRIGGER.search(title):
@@ -571,6 +628,16 @@ def strip_todoist_prefix(title: str) -> str:
     """Removes an explicit "Todoist: " escape prefix so it doesn't end up in the task title."""
     match = TODOIST_TRIGGER.match(title)
     return match.group(1).strip() if match else title
+
+
+def extract_terminal_command(title: str) -> str:
+    """Extracts the command part from a Terminal-trigger task title.
+    Returns an empty string if the title is bare trigger noise (e.g. 'Terminal', 'sh')."""
+    item = re.sub(r"\s+", " ", title).strip()
+    match = re.search(r"^\s*(?:sh|bash|terminal|cmd|run)\s*[:\-]\s*(.+)$", item, re.IGNORECASE)
+    if match:
+        return match.group(1).strip()
+    return ""
 
 
 def extract_walmart_item(title: str) -> str:
@@ -708,7 +775,7 @@ def parse_item_quantity(item: str) -> tuple[str, int]:
     if not rest:
         return item, 1
 
-    first_word = re.split(r"\s", rest, 1)[0].strip(".,").lower()
+    first_word = re.split(r"\s", rest, maxsplit=1)[0].strip(".,").lower()
     if first_word in WALMART_QUANTITY_UNIT_WORDS:
         return item, 1
 
@@ -853,6 +920,40 @@ def ask_obsidian(question: str) -> str:
     return answer
 
 
+def run_terminal_command(command: str, timeout: int = TERMINAL_TIMEOUT_SECONDS) -> str:
+    """Executes a shell command via subprocess and returns formatted output.
+    Captures stdout, stderr, and exit status. Never raises on non-zero exit codes -
+    the output and exit status are returned so they can be written to the task notes."""
+    logger.info(f"Running terminal command: {command!r}")
+    try:
+        result = subprocess.run(
+            command,
+            shell=True,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        logger.warning(f"Terminal command timed out after {timeout}s: {command!r}")
+        return f"Command timed out after {timeout}s"
+    except Exception as e:
+        logger.error(f"Terminal command failed to execute: {e}")
+        return f"Command execution error: {e}"
+
+    stdout = (result.stdout or "").strip()
+    stderr = (result.stderr or "").strip()
+
+    parts = []
+    if stdout:
+        parts.append(stdout)
+    if stderr:
+        parts.append(f"stderr:\n{stderr}")
+    if result.returncode != 0:
+        parts.append(f"(exit code: {result.returncode})")
+
+    return "\n\n".join(parts) if parts else "(no output)"
+
+
 def utf16_len(text: str) -> int:
     """Length in UTF-16 code units - the unit Google Tasks counts notes in."""
     return len(text.encode("utf-16-le")) // 2
@@ -985,6 +1086,7 @@ def sync(tasklist: str = TASKLIST) -> int:
     logger.info(f"Starting sync process for tasklist ID: {tasklist}")
 
     try:
+        _check_gws_auth()
         seen = load_seen()
         synced = 0
         failed = 0
@@ -1016,13 +1118,36 @@ def sync(tasklist: str = TASKLIST) -> int:
             # One bad task must not abort the batch: on failure the task is left unseen so
             # the next poll retries it, and the remaining tasks still get processed.
             try:
-                notes_for_done = None  # only the Obsidian and Help branches set this
+                notes_for_done = None  # Obsidian, Terminal, and Help branches set this
                 cosmetic_notes = None  # only the Walmart no-action case sets this
                 route = classify_route(title)
                 if route == "help":
                     notes = (task.get("notes") or "").strip()
                     notes_for_done = build_updated_notes(notes, HELP_TEXT, HELP_ANSWER_HEADER, HELP_ANSWER_HEADER_BARE)
                     print(f"  [help] {title}")
+                elif route == "terminal":
+                    notes = (task.get("notes") or "").strip()
+                    title_cmd = extract_terminal_command(title)
+                    if title_cmd.strip(" ?.:-,").lower() in TERMINAL_BARE_LEFTOVERS:
+                        title_cmd = ""
+                    command = f"{title_cmd}\n{notes}" if (title_cmd and notes) else (title_cmd or notes)
+
+                    if not command:
+                        logger.info(
+                            f"Terminal task '{title}' (ID: {tid}) has no command in title or "
+                            "notes yet; leaving unseen for a later poll."
+                        )
+                        continue  # not a failure - nothing to run yet; no seen/DONE
+
+                    logger.info(f"Task matches Terminal trigger. Running command: {command!r}")
+                    output = run_terminal_command(command)
+                    print(f"  [terminal] {title}")
+                    notes_for_done = build_updated_notes(
+                        notes,
+                        output,
+                        header=TERMINAL_ANSWER_HEADER,
+                        header_bare=TERMINAL_ANSWER_HEADER_BARE,
+                    )
                 elif route == "walmart":
                     item_name = extract_walmart_item(title)
                     notes = (task.get("notes") or "").strip()
