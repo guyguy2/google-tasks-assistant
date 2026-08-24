@@ -3,6 +3,7 @@
 A minimalist, zero-third-party-dependency personal automation assistant in pure Python. It polls **Google Tasks** (created via phone, voice typing, Android assistant, or web) and routes them into actionable workflows:
 
 - 📋 **Todoist**: Syncs tasks with due dates, notes, and smart merging.
+- 🤖 **Agent / Autonomous Automation**: Autonomously determines and executes AppleScripts, UI actions, or shell commands via headless Claude Code (`claude -p`).
 - 💻 **Terminal / Shell**: Executes shell commands and appends stdout, stderr, and exit codes directly into the task description.
 - 🛒 **Walmart Cart**: Automatically adds grocery items and quantities to your Walmart shopping cart via browser automation.
 - 🧠 **Obsidian Vault Q&A**: Answers questions against your local Obsidian vault using headless Claude Code (`claude -p`).
@@ -20,6 +21,7 @@ flowchart LR
 
     subgraph OUT["🚀 Automated Actions"]
         TD["📋 Todoist<br>Task Sync"]
+        AG["🤖 Agent<br>Autonomous Actions"]
         SH["💻 Terminal<br>Shell Execution"]
         WM["🛒 Walmart<br>Cart Automation"]
         OB["🧠 Obsidian<br>Vault Q&A"]
@@ -28,6 +30,7 @@ flowchart LR
 
     GT --> R
     R --> TD
+    R --> AG
     R --> SH
     R --> WM
     R --> OB
@@ -44,6 +47,7 @@ Routing is determined from the task title (evaluated in priority order):
 | :--- | :--- | :--- |
 | **Todoist Escape Hatch** | `Todoist: read Walmart report`<br>`Todoist: buy obsidian stone` | Forces the task to Todoist, stripping the `Todoist: ` prefix. |
 | **Help Guide** | `help`<br>`what can I ask you` | Appends a full routing cheatsheet to the Google Task's notes. |
+| **Agent / Automation** | `do: open Spotify and play jazz`<br>`agent: open Notes and create note`<br>`claude: export calendar`<br>`gemini: run report` | Autonomously determines the required AppleScripts, UI clicks, or shell commands and executes them directly via headless `claude -p`. Appends the result summary to the task notes. Prompts can also go in the task notes with bare title (`Agent`, `Do`). |
 | **Terminal / Shell** | `terminal. run ls -l`<br>`sh: git status`<br>`run: uv run pytest`<br>`terminal: uptime`<br>`cmd: df -h` | Runs the command in a shell subprocess. Captures stdout, stderr, and return code and appends them to the task description. If the title is bare (`Terminal`, `sh`), the command is read from the task notes. |
 | **Walmart Cart** | `walmart: milk, 2 yogurts`<br>`buy bananas at walmart`<br>`add eggs and bread to cart` | Parses items and quantities (up to 5 per item) and adds them directly to your online Walmart cart. Notes are updated if an item is out of stock. |
 | **Obsidian Vault Q&A** | `obsidian: summarize project X`<br>`ask obsidian: what did I write about taxes?` | Answers the question using local Obsidian vault notes via headless `claude -p` and saves the answer into the task notes. |

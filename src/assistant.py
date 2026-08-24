@@ -170,6 +170,19 @@ TERMINAL_TIMEOUT_SECONDS = 120
 TERMINAL_ANSWER_HEADER = "\n\n--- Terminal output ---\n"
 TERMINAL_ANSWER_HEADER_BARE = "Terminal output:\n"
 
+AGENT_TRIGGER = re.compile(
+    r"^\s*(?:agent|claude|gemini|agy)\b"
+    r"|^\s*do\s*[:.\-,]\s*.+"
+    r"|^\s*do\s*[:.\-]?[?!.]*\s*$",
+    re.IGNORECASE,
+)
+AGENT_BARE_LEFTOVERS = {"", "agent", "do", "claude", "gemini", "agy", "task", "command", "prompt", "instruction"}
+AGENT_TIMEOUT_SECONDS = int(os.environ.get("AGENT_TIMEOUT_SECONDS", "300"))
+AGENT_MAX_BUDGET_USD = float(os.environ.get("AGENT_MAX_BUDGET_USD", "1.00"))
+AGENT_MODEL = os.environ.get("AGENT_MODEL", "sonnet")
+AGENT_ANSWER_HEADER = "\n\n--- Agent output ---\n"
+AGENT_ANSWER_HEADER_BARE = "Agent output:\n"
+
 # Escape hatch: an explicit "Todoist: " prefix forces the Todoist route and is stripped from
 # the created task's title. The anchored triggers above still can't tell "Walmart: milk" from
 # "Walmart earnings report", so this is the way to say "just make it a task".
@@ -183,6 +196,11 @@ HELP_ANSWER_HEADER = "\n\n--- Help ---\n"
 HELP_ANSWER_HEADER_BARE = ""  # HELP_TEXT is self-descriptive; no header needed when notes were empty
 HELP_TEXT = (
     "Here's what you can ask me:\n\n"
+    "Agent / Autonomous Automation - start the title with \"agent:\", \"do:\",\n"
+    "  \"claude:\", \"gemini:\", or \"agy:\" (e.g. \"do: open Spotify and play jazz\",\n"
+    "  \"agent: open Notes and write a poem\", \"claude: export today's calendar\").\n"
+    "  Prompts can also go in the notes with title \"Agent\", \"Do\", \"Claude\", etc.\n"
+    "  Claude Code autonomously runs AppleScript/commands and appends results to notes.\n\n"
     "Terminal / Shell - start the title with \"terminal:\", \"sh:\", \"bash:\",\n"
     "  \"cmd:\", or \"run:\" (e.g. \"terminal. run ls -l\", \"sh: git status\",\n"
     "  \"run: uv run pytest\", \"terminal: uptime\").\n"
@@ -618,13 +636,15 @@ def send_to_todoist(title: str, due: str | None, notes: str | None = None, todoi
             raise
 
 def classify_route(title: str) -> str:
-    """Returns the route a task title takes: "todoist", "help", "terminal", "walmart" or "obsidian".
+    """Returns the route a task title takes: "todoist", "help", "agent", "terminal", "walmart" or "obsidian".
     Single source of truth for both the sync() loop and its Todoist-prefetch filter -
     they must never disagree about where a task is going."""
     if TODOIST_TRIGGER.match(title):
         return "todoist"  # explicit escape hatch, checked first so it beats every trigger
     if HELP_TRIGGER.match(title):
         return "help"
+    if AGENT_TRIGGER.match(title):
+        return "agent"
     if TERMINAL_TRIGGER.match(title):
         return "terminal"
     if WALMART_TRIGGER.search(title):
@@ -638,6 +658,34 @@ def strip_todoist_prefix(title: str) -> str:
     """Removes an explicit "Todoist: " escape prefix so it doesn't end up in the task title."""
     match = TODOIST_TRIGGER.match(title)
     return match.group(1).strip() if match else title
+
+
+def extract_agent_prompt(title: str) -> str:
+    """Extracts the prompt/instruction part from an Agent-trigger task title.
+    Returns an empty string if the title is bare trigger noise (e.g. 'agent', 'do', 'claude', 'gemini')."""
+    item = re.sub(r"\s+", " ", title).strip()
+
+    # 1. Leading "agent", "claude", "gemini", "agy", optionally followed by punctuation
+    match = re.search(
+        r"^\s*(?:agent|claude|gemini|agy)\b[\s:.\-,]*(.*)$",
+        item,
+        re.IGNORECASE,
+    )
+    if match:
+        extracted = match.group(1).strip()
+        if extracted.lower() in AGENT_BARE_LEFTOVERS:
+            return ""
+        return extracted
+
+    # 2. Leading "do" with explicit separator (: - . ,)
+    match = re.search(r"^\s*do\s*[:.\-,]\s*(.*)$", item, re.IGNORECASE)
+    if match:
+        extracted = match.group(1).strip()
+        if extracted.lower() in AGENT_BARE_LEFTOVERS:
+            return ""
+        return extracted
+
+    return ""
 
 
 def extract_terminal_command(title: str) -> str:
@@ -1006,6 +1054,72 @@ def run_terminal_command(command: str, timeout: int = TERMINAL_TIMEOUT_SECONDS) 
     return "\n\n".join(parts) if parts else "(no output)"
 
 
+def run_agent_task(prompt: str, timeout: int = AGENT_TIMEOUT_SECONDS) -> str:
+    """Runs `claude -p` headless with execution permissions to autonomously determine
+    and execute AppleScripts, shell commands, or other tools to complete the user's task.
+    Returns the agent's summary output text. Never raises on tool execution errors -
+    returns the agent's explanation/output so it can be written to the task notes."""
+    prompt = (prompt or "").strip()
+    if not prompt:
+        return "Unrecognized agent task: no prompt provided."
+
+    env = os.environ.copy()
+    env.pop("ANTHROPIC_API_KEY", None)  # force subscription/OAuth auth
+
+    system_instruction = (
+        "You are an autonomous macOS automation agent executing a task requested by the user. "
+        "Determine the necessary shell commands, AppleScripts (using osascript), or tools to complete "
+        "the user's request, execute them directly, and return a concise summary of what was done.\n\n"
+        f"User request: {prompt}"
+    )
+
+    argv = [
+        "claude", "-p", system_instruction,
+        "--model", AGENT_MODEL,
+        "--dangerously-skip-permissions",
+        "--output-format", "json",
+        "--no-session-persistence",
+        "--max-budget-usd", str(AGENT_MAX_BUDGET_USD),
+    ]
+
+    logger.info(f"Running agent task with claude -p. Prompt: {prompt!r}")
+    try:
+        result = subprocess.run(
+            argv,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        logger.warning(f"Agent task timed out after {timeout}s: {prompt!r}")
+        return f"Agent task timed out after {timeout}s"
+    except Exception as e:
+        logger.error(f"Agent task failed to execute: {e}")
+        return f"Agent task execution error: {e}"
+
+    if result.returncode != 0:
+        err = (result.stderr or "").strip()
+        logger.warning(f"claude -p exited {result.returncode}. stderr: {err[:500]}")
+        return f"Agent error (exit code {result.returncode}):\n{err or result.stdout or '(no output)'}"
+
+    try:
+        data = json.loads(result.stdout)
+    except json.JSONDecodeError as je:
+        logger.warning(f"claude -p returned non-JSON output: {je}. stdout[:500]={result.stdout[:500]!r}")
+        return result.stdout.strip() or "(no output)"
+
+    if data.get("is_error"):
+        return f"Agent error: {data.get('result') or 'unknown error'}"
+
+    answer = (data.get("result") or "").strip()
+    if not answer:
+        return "(Task completed with no output)"
+
+    logger.info(f"Agent task succeeded in {data.get('duration_ms', '?')}ms, cost ${data.get('total_cost_usd', '?')}")
+    return answer
+
+
 def utf16_len(text: str) -> int:
     """Length in UTF-16 code units - the unit Google Tasks counts notes in."""
     return len(text.encode("utf-16-le")) // 2
@@ -1177,6 +1291,32 @@ def sync(tasklist: str = TASKLIST) -> int:
                     notes = (task.get("notes") or "").strip()
                     notes_for_done = build_updated_notes(notes, HELP_TEXT, HELP_ANSWER_HEADER, HELP_ANSWER_HEADER_BARE)
                     print(f"  [help] {title}")
+                elif route == "agent":
+                    notes = (task.get("notes") or "").strip()
+                    title_prompt = extract_agent_prompt(title)
+                    if title_prompt.strip(" ?.:-,").lower() in AGENT_BARE_LEFTOVERS:
+                        title_prompt = ""
+                    prompt = f"{title_prompt}\n{notes}" if (title_prompt and notes) else (title_prompt or notes)
+                    prompt = prompt.strip()
+
+                    if not prompt:
+                        logger.info(
+                            f"Agent task '{title}' (ID: {tid}) has no prompt in title or "
+                            "notes; returning unrecognized message in task body."
+                        )
+                        output = "Unrecognized agent task: no instruction provided in title or notes."
+                        print(f"  [agent] {title} (no prompt provided)")
+                    else:
+                        logger.info(f"Task matches Agent trigger. Running agent prompt: {prompt!r}")
+                        output = run_agent_task(prompt)
+                        print(f"  [agent] {title}")
+
+                    notes_for_done = build_updated_notes(
+                        notes,
+                        output,
+                        header=AGENT_ANSWER_HEADER,
+                        header_bare=AGENT_ANSWER_HEADER_BARE,
+                    )
                 elif route == "terminal":
                     notes = (task.get("notes") or "").strip()
                     title_cmd = extract_terminal_command(title)
@@ -1328,7 +1468,16 @@ What is possible:
      - Titles starting with "Todoist: " are forced down this route, with
        the prefix stripped, as an escape hatch from the routes below.
 
-  2. Walmart Auto-Routing:
+  2. Agent / Autonomous Automation:
+     Titles starting with "agent:", "do:", "claude:", "gemini:", or "agy:"
+     (e.g. "do: open Spotify and play jazz", "agent: open Notes and write a poem")
+     are executed by Claude Code running headlessly with full tool execution permissions.
+     Claude Code generates and executes AppleScripts, shell commands, or other tools
+     autonomously and appends a summary of results to the task notes.
+     Prompts can also be placed directly in the task notes with bare trigger titles.
+     Bypasses Todoist and Walmart.
+
+  3. Walmart Auto-Routing:
      Shopping-shaped titles are routed to Walmart: ones starting with
      "walmart", starting with a buying verb and mentioning walmart, ending
      in "at/on/from walmart", or saying "add ... to cart". The script calls
@@ -1336,7 +1485,7 @@ What is possible:
      Walmart shopping cart, completely bypassing Todoist. A stray mention
      ("Call Walmart") does not trigger it.
 
-  3. Terminal / Shell Command Execution:
+  4. Terminal / Shell Command Execution:
      Titles starting with "terminal", "shell", "sh", "bash", "cmd", or "run:"
      (e.g. "terminal. run ls -l", "sh: git status", "run: uv run pytest")
      have their command executed via subprocess. Output, error streams,
@@ -1345,7 +1494,7 @@ What is possible:
      the command can be placed directly in the task's notes.
      Bypasses Todoist and Walmart.
 
-  4. Obsidian Vault Q&A Routing:
+  5. Obsidian Vault Q&A Routing:
      Titles starting with "obsidian"/"ask obsidian", or mentioning
      "obsidian vault"/"obsidian notes", have the rest of the
      title (and/or notes) treated as a question, answered by running
@@ -1354,17 +1503,17 @@ What is possible:
      Bypasses both Todoist and Walmart. If no question is present yet,
      the task is left unprocessed for a later poll rather than failed.
 
-  5. Help:
+  6. Help:
      A task titled just "help" or "what can I ask you" gets a guide to
      all the routes above appended to its notes (original notes preserved),
      instead of being routed anywhere.
 
-  6. Automatic Authentication Recovery:
+  7. Automatic Authentication Recovery:
      If the Google Workspace CLI (gws) encounters authentication or permission
      issues, the assistant automatically prompts you to log in and re-authorize
      the 'tasks' scope.
 
-  7. Idempotency & De-duplication:
+  8. Idempotency & De-duplication:
      The assistant tracks processed task IDs in state.json and persists changes
      after each successfully processed task, preventing duplicates and ensuring
      runs are always safe to retry if interrupted.
@@ -1379,7 +1528,7 @@ Dependencies:
   - uv: To manage the Python environment and run the script
   - osascript (macOS): Required for Chrome integration (Walmart auto-routing)
   - claude: Claude Code CLI (subscription/OAuth login; used headless via -p
-    for Obsidian Vault Q&A routing)""")
+    for Obsidian Vault Q&A and Agent Autonomous Automation)""")
 
 
 if __name__ == "__main__":

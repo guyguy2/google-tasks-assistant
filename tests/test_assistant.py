@@ -856,6 +856,27 @@ class TestAssistant(unittest.TestCase):
             # Obsidian false positives - these used to bill a claude -p call.
             ("buy obsidian polish stone", "todoist"),
             ("what's the deal with obsidian sync conflicts", "todoist"),
+            # Agent / Automation: prefixes and bare keywords
+            ("do: open Spotify and play jazz", "agent"),
+            ("do - open Notes", "agent"),
+            ("do. launch Safari", "agent"),
+            ("do, click button", "agent"),
+            ("agent: open Notes and create note", "agent"),
+            ("agent - check status", "agent"),
+            ("claude: export calendar", "agent"),
+            ("gemini: run report", "agent"),
+            ("agy: automate workflow", "agent"),
+            ("Agent", "agent"),
+            ("Agent.", "agent"),
+            ("Do", "agent"),
+            ("Do.", "agent"),
+            ("Claude", "agent"),
+            ("Gemini", "agent"),
+            ("Agy", "agent"),
+            # Agent false positives - these must route to Todoist.
+            ("Do the laundry", "todoist"),
+            ("Do taxes tomorrow", "todoist"),
+            ("Do grocery shopping", "todoist"),
             # Terminal / Shell: prefixes and bare keywords
             ("sh: git status", "terminal"),
             ("sh - ls -la", "terminal"),
@@ -875,6 +896,8 @@ class TestAssistant(unittest.TestCase):
             ("Airport terminal 2", "todoist"),
             # Help, and the escape hatch.
             ("help", "help"),
+            ("Todoist: do: open Spotify", "todoist"),
+            ("Todoist: agent: check status", "todoist"),
             ("Todoist: sh: git status", "todoist"),
             ("Todoist: read Walmart earnings report", "todoist"),
             ("Todoist: ask obsidian about X", "todoist"),
@@ -991,6 +1014,76 @@ class TestAssistant(unittest.TestCase):
         for title, expected in cases:
             with self.subTest(title=title):
                 self.assertEqual(assistant.extract_obsidian_question(title), expected)
+
+    def test_extract_agent_prompt(self):
+        cases = [
+            ("do: open Spotify and play jazz", "open Spotify and play jazz"),
+            ("do - open Notes", "open Notes"),
+            ("do. launch Safari", "launch Safari"),
+            ("do, click button", "click button"),
+            ("agent: open Notes and create note", "open Notes and create note"),
+            ("agent - check status", "check status"),
+            ("agent. run report", "run report"),
+            ("agent, click OK", "click OK"),
+            ("agent open Spotify", "open Spotify"),
+            ("claude: export calendar", "export calendar"),
+            ("claude - export calendar", "export calendar"),
+            ("claude export calendar", "export calendar"),
+            ("gemini: run report", "run report"),
+            ("gemini run report", "run report"),
+            ("agy: automate workflow", "automate workflow"),
+            ("Agent", ""),
+            ("Agent.", ""),
+            ("Do", ""),
+            ("Do.", ""),
+            ("Do:", ""),
+            ("Claude", ""),
+            ("Gemini", ""),
+            ("Agy", ""),
+        ]
+        for title, expected in cases:
+            with self.subTest(title=title):
+                self.assertEqual(assistant.extract_agent_prompt(title), expected)
+
+    def test_agent_trigger_matching(self):
+        matches = [
+            "do: open Spotify and play jazz",
+            "do - open Notes",
+            "do. launch Safari",
+            "do, click button",
+            "agent: open Notes and create note",
+            "agent - check status",
+            "agent. run report",
+            "agent, click OK",
+            "agent open Spotify",
+            "claude: export calendar",
+            "claude - export calendar",
+            "claude export calendar",
+            "gemini: run report",
+            "gemini run report",
+            "agy: automate workflow",
+            "Agent",
+            "Agent.",
+            "Do",
+            "Do.",
+            "Do:",
+            "Claude",
+            "Gemini",
+            "Agy",
+        ]
+        non_matches = [
+            "Do the laundry",
+            "Do taxes tomorrow",
+            "Do grocery shopping",
+            "Read Walmart earnings report",
+        ]
+        for title in matches:
+            with self.subTest(title=title):
+                self.assertIsNotNone(assistant.AGENT_TRIGGER.match(title), f"expected match: {title!r}")
+                self.assertEqual(assistant.classify_route(title), "agent")
+        for title in non_matches:
+            with self.subTest(title=title):
+                self.assertNotEqual(assistant.classify_route(title), "agent", f"expected non-agent route: {title!r}")
 
     def test_extract_terminal_command(self):
         cases = [
@@ -1142,6 +1235,80 @@ class TestAssistant(unittest.TestCase):
         mock_run.side_effect = OSError("Permission denied")
         output = assistant.run_terminal_command("bad_cmd")
         self.assertIn("Command execution error: Permission denied", output)
+
+    @patch("subprocess.run")
+    def test_run_agent_task_success(self, mock_run):
+        mock_run.return_value = MagicMock(
+            returncode=0,
+            stdout=json.dumps({"is_error": False, "result": "Opened Spotify and played jazz."}),
+            stderr="",
+        )
+        with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "sk-test", "PATH": "/usr/bin"}, clear=False):
+            output = assistant.run_agent_task("open Spotify and play jazz")
+
+        self.assertEqual(output, "Opened Spotify and played jazz.")
+        args, kwargs = mock_run.call_args
+        argv = args[0]
+        self.assertEqual(argv[0], "claude")
+        self.assertEqual(argv[1], "-p")
+        self.assertIn("open Spotify and play jazz", argv[2])
+        self.assertIn("--model", argv)
+        self.assertIn(assistant.AGENT_MODEL, argv)
+        self.assertIn("--dangerously-skip-permissions", argv)
+        self.assertIn("--output-format", argv)
+        self.assertIn("json", argv)
+        self.assertEqual(kwargs["timeout"], assistant.AGENT_TIMEOUT_SECONDS)
+        self.assertNotIn("ANTHROPIC_API_KEY", kwargs["env"])
+
+    def test_run_agent_task_empty_prompt(self):
+        output = assistant.run_agent_task("")
+        self.assertEqual(output, "Unrecognized agent task: no prompt provided.")
+
+    @patch("subprocess.run")
+    def test_run_agent_task_nonzero_exit(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="permission denied")
+        output = assistant.run_agent_task("launch something")
+        self.assertIn("Agent error (exit code 1)", output)
+        self.assertIn("permission denied", output)
+
+    @patch("subprocess.run")
+    def test_run_agent_task_timeout(self, mock_run):
+        import subprocess
+        mock_run.side_effect = subprocess.TimeoutExpired(cmd="claude", timeout=300)
+        output = assistant.run_agent_task("complex task", timeout=300)
+        self.assertEqual(output, "Agent task timed out after 300s")
+
+    @patch("subprocess.run")
+    def test_run_agent_task_is_error_true(self, mock_run):
+        mock_run.return_value = MagicMock(
+            returncode=0,
+            stdout=json.dumps({"is_error": True, "result": "Quota exceeded"}),
+            stderr="",
+        )
+        output = assistant.run_agent_task("prompt")
+        self.assertEqual(output, "Agent error: Quota exceeded")
+
+    @patch("subprocess.run")
+    def test_run_agent_task_malformed_json(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout="Raw agent text response", stderr="")
+        output = assistant.run_agent_task("prompt")
+        self.assertEqual(output, "Raw agent text response")
+
+    @patch("subprocess.run")
+    def test_run_agent_task_empty_result(self, mock_run):
+        mock_run.return_value = MagicMock(
+            returncode=0,
+            stdout=json.dumps({"is_error": False, "result": ""}),
+            stderr="",
+        )
+        output = assistant.run_agent_task("prompt")
+        self.assertEqual(output, "(Task completed with no output)")
+
+    @patch("subprocess.run")
+    def test_run_agent_task_os_error(self, mock_run):
+        mock_run.side_effect = OSError("Executable not found")
+        output = assistant.run_agent_task("prompt")
+        self.assertIn("Agent task execution error: Executable not found", output)
 
     @patch("subprocess.run")
     def test_ask_obsidian_success(self, mock_run):
@@ -1620,6 +1787,111 @@ class TestAssistant(unittest.TestCase):
 
         mock_mark_done.assert_called_once()
         self.assertNotIn("task_sh", assistant.load_seen())
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.run_agent_task")
+    def test_sync_routes_agent_task_from_title(self, mock_run_agent, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_agent", "title": "do: open Spotify and play jazz"},
+        ]
+        mock_fetch_td.return_value = {}
+        mock_run_agent.return_value = "Opened Spotify and started playback."
+
+        assistant.sync()
+
+        mock_run_agent.assert_called_once_with("open Spotify and play jazz")
+        mock_mark_done.assert_called_once_with(
+            assistant.TASKLIST,
+            "task_agent",
+            "do: open Spotify and play jazz",
+            notes="Agent output:\nOpened Spotify and started playback.",
+        )
+        self.assertIn("task_agent", assistant.load_seen())
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.run_agent_task")
+    def test_sync_routes_agent_task_from_bare_title_using_notes(self, mock_run_agent, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_agent", "title": "Agent", "notes": "open Notes and create note"},
+        ]
+        mock_fetch_td.return_value = {}
+        mock_run_agent.return_value = "Created new note."
+
+        assistant.sync()
+
+        mock_run_agent.assert_called_once_with("open Notes and create note")
+        self.assertIn("task_agent", assistant.load_seen())
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.run_agent_task")
+    def test_sync_agent_task_combines_title_and_notes(self, mock_run_agent, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_agent", "title": "claude: export calendar", "notes": "for this week only"},
+        ]
+        mock_fetch_td.return_value = {}
+        mock_run_agent.return_value = "Exported calendar events."
+
+        assistant.sync()
+
+        mock_run_agent.assert_called_once_with("export calendar\nfor this week only")
+        notes_arg = mock_mark_done.call_args.kwargs["notes"]
+        self.assertEqual(notes_arg, "for this week only" + assistant.AGENT_ANSWER_HEADER + "Exported calendar events.")
+        self.assertIn("task_agent", assistant.load_seen())
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.run_agent_task")
+    def test_sync_agent_empty_prompt_writes_unrecognized_note_and_marks_done(self, mock_run_agent, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_agent", "title": "Agent", "notes": ""},
+        ]
+        mock_fetch_td.return_value = {}
+
+        assistant.sync()
+
+        mock_run_agent.assert_not_called()
+        mock_mark_done.assert_called_once_with(
+            assistant.TASKLIST,
+            "task_agent",
+            "Agent",
+            notes="Agent output:\nUnrecognized agent task: no instruction provided in title or notes.",
+        )
+        self.assertIn("task_agent", assistant.load_seen())
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.run_agent_task")
+    def test_sync_leaves_agent_task_unseen_when_notes_write_fails(self, mock_run_agent, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_agent", "title": "do: open Spotify"},
+        ]
+        mock_run_agent.return_value = "Done"
+        mock_mark_done.return_value = False
+
+        assistant.sync()
+
+        mock_mark_done.assert_called_once()
+        self.assertNotIn("task_agent", assistant.load_seen())
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    def test_sync_does_not_prefetch_todoist_when_only_agent_tasks_present(self, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_agent", "title": "agent: check status"},
+        ]
+
+        assistant.sync()
+
+        mock_fetch_td.assert_not_called()
 
     @patch("assistant.mark_task_title_done")
     @patch("assistant.fetch_todoist_tasks")
