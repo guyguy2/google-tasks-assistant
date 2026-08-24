@@ -1025,6 +1025,18 @@ class TestAssistant(unittest.TestCase):
             timeout=assistant.TERMINAL_TIMEOUT_SECONDS,
         )
 
+    def test_run_terminal_command_empty_command(self):
+        output = assistant.run_terminal_command("")
+        self.assertEqual(output, "Unrecognized command: no command specified.")
+
+    @patch("subprocess.run")
+    def test_run_terminal_command_unrecognized_command_not_found(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=127, stdout="", stderr="zsh: command not found: unknown_cmd")
+        output = assistant.run_terminal_command("unknown_cmd")
+        self.assertIn("Unrecognized command: unknown_cmd", output)
+        self.assertIn("stderr:\nzsh: command not found: unknown_cmd", output)
+        self.assertIn("(exit code: 127)", output)
+
     @patch("subprocess.run")
     def test_run_terminal_command_empty_output(self, mock_run):
         mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
@@ -1468,7 +1480,7 @@ class TestAssistant(unittest.TestCase):
     @patch("assistant.fetch_todoist_tasks")
     @patch("assistant.fetch_tasks")
     @patch("assistant.run_terminal_command")
-    def test_sync_terminal_bare_title_with_empty_notes_left_unseen(self, mock_run_cmd, mock_fetch, mock_fetch_td, mock_mark_done):
+    def test_sync_terminal_bare_title_with_empty_notes_returns_unrecognized(self, mock_run_cmd, mock_fetch, mock_fetch_td, mock_mark_done):
         mock_fetch.return_value = [
             {"id": "task_empty", "title": "Terminal", "notes": ""},
         ]
@@ -1477,8 +1489,13 @@ class TestAssistant(unittest.TestCase):
         assistant.sync()
 
         mock_run_cmd.assert_not_called()
-        mock_mark_done.assert_not_called()
-        self.assertNotIn("task_empty", assistant.load_seen())
+        mock_mark_done.assert_called_once_with(
+            assistant.TASKLIST,
+            "task_empty",
+            "Terminal",
+            notes="Terminal output:\nUnrecognized command: no command provided in title or notes.",
+        )
+        self.assertIn("task_empty", assistant.load_seen())
 
     @patch("assistant.mark_task_title_done")
     @patch("assistant.fetch_todoist_tasks")

@@ -924,6 +924,10 @@ def run_terminal_command(command: str, timeout: int = TERMINAL_TIMEOUT_SECONDS) 
     """Executes a shell command via subprocess and returns formatted output.
     Captures stdout, stderr, and exit status. Never raises on non-zero exit codes -
     the output and exit status are returned so they can be written to the task notes."""
+    command = (command or "").strip()
+    if not command:
+        return "Unrecognized command: no command specified."
+
     logger.info(f"Running terminal command: {command!r}")
     try:
         result = subprocess.run(
@@ -944,10 +948,18 @@ def run_terminal_command(command: str, timeout: int = TERMINAL_TIMEOUT_SECONDS) 
     stderr = (result.stderr or "").strip()
 
     parts = []
-    if stdout:
-        parts.append(stdout)
-    if stderr:
-        parts.append(f"stderr:\n{stderr}")
+    if result.returncode == 127 or "command not found" in stderr.lower() or "not recognized" in stderr.lower():
+        parts.append(f"Unrecognized command: {command}")
+        if stderr:
+            parts.append(f"stderr:\n{stderr}")
+        if stdout:
+            parts.append(f"stdout:\n{stdout}")
+    else:
+        if stdout:
+            parts.append(stdout)
+        if stderr:
+            parts.append(f"stderr:\n{stderr}")
+
     if result.returncode != 0:
         parts.append(f"(exit code: {result.returncode})")
 
@@ -1131,17 +1143,20 @@ def sync(tasklist: str = TASKLIST) -> int:
                     if title_cmd.strip(" ?.:-,").lower() in TERMINAL_BARE_LEFTOVERS:
                         title_cmd = ""
                     command = f"{title_cmd}\n{notes}" if (title_cmd and notes) else (title_cmd or notes)
+                    command = command.strip()
 
                     if not command:
                         logger.info(
                             f"Terminal task '{title}' (ID: {tid}) has no command in title or "
-                            "notes yet; leaving unseen for a later poll."
+                            "notes; returning unrecognized message in task body."
                         )
-                        continue  # not a failure - nothing to run yet; no seen/DONE
+                        output = "Unrecognized command: no command provided in title or notes."
+                        print(f"  [terminal] {title} (unrecognized command)")
+                    else:
+                        logger.info(f"Task matches Terminal trigger. Running command: {command!r}")
+                        output = run_terminal_command(command)
+                        print(f"  [terminal] {title}")
 
-                    logger.info(f"Task matches Terminal trigger. Running command: {command!r}")
-                    output = run_terminal_command(command)
-                    print(f"  [terminal] {title}")
                     notes_for_done = build_updated_notes(
                         notes,
                         output,
