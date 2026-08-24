@@ -994,23 +994,95 @@ class TestAssistant(unittest.TestCase):
 
     def test_extract_terminal_command(self):
         cases = [
+            ("terminal. run ls -l", "ls -l"),
+            ("terminal: run ls -l", "ls -l"),
+            ("terminal run ls -l", "ls -l"),
+            ("terminal. ls -l", "ls -l"),
+            ("terminal: ls -l", "ls -l"),
+            ("terminal - ls -l", "ls -l"),
+            ("terminal, ls -l", "ls -l"),
+            ("terminal ls -l", "ls -l"),
+            ("terminal command: ls -l", "ls -l"),
+            ("terminal cmd: ls -l", "ls -l"),
+            ("shell: uptime", "uptime"),
+            ("shell. uptime", "uptime"),
+            ("shell run uptime", "uptime"),
             ("sh: git status", "git status"),
+            ("sh. git status", "git status"),
             ("sh - ls -la", "ls -la"),
+            ("sh: run git status", "git status"),
+            ("sh. run git status", "git status"),
             ("bash: echo hello", "echo hello"),
+            ("bash. echo hello", "echo hello"),
             ("terminal: uptime", "uptime"),
             ("cmd: df -h", "df -h"),
+            ("cmd. df -h", "df -h"),
             ("run: uv run pytest", "uv run pytest"),
+            ("run. pytest", "pytest"),
+            ("run - pytest", "pytest"),
             ("Terminal", ""),
             ("Terminal.", ""),
+            ("Terminal. run", ""),
+            ("Terminal run", ""),
             ("sh", ""),
+            ("sh.", ""),
             ("sh:", ""),
             ("bash", ""),
             ("cmd", ""),
             ("run", ""),
+            ("run.", ""),
         ]
         for title, expected in cases:
             with self.subTest(title=title):
                 self.assertEqual(assistant.extract_terminal_command(title), expected)
+
+    def test_terminal_trigger_matching(self):
+        matches = [
+            "terminal. run ls -l",
+            "terminal: run ls -l",
+            "terminal run ls -l",
+            "terminal. ls -l",
+            "terminal: ls -l",
+            "terminal - ls -l",
+            "terminal, ls -l",
+            "terminal ls -l",
+            "Terminal",
+            "Terminal.",
+            "terminal",
+            "shell: uptime",
+            "shell. uptime",
+            "shell uptime",
+            "sh: git status",
+            "sh. git status",
+            "sh - git status",
+            "sh git status",
+            "sh",
+            "sh.",
+            "bash: echo hello",
+            "bash. echo hello",
+            "cmd: df -h",
+            "cmd. df -h",
+            "run: uv run pytest",
+            "run. pytest",
+            "run - pytest",
+            "run, pytest",
+            "run",
+            "run.",
+        ]
+        non_matches = [
+            "Run 5 miles",
+            "Run errands",
+            "Run to the grocery store",
+            "Run payroll",
+            "Read Walmart earnings report",
+        ]
+        for title in matches:
+            with self.subTest(title=title):
+                self.assertIsNotNone(assistant.TERMINAL_TRIGGER.match(title), f"expected match: {title!r}")
+                self.assertEqual(assistant.classify_route(title), "terminal")
+        for title in non_matches:
+            with self.subTest(title=title):
+                self.assertNotEqual(assistant.classify_route(title), "terminal", f"expected non-terminal route: {title!r}")
 
     @patch("subprocess.run")
     def test_run_terminal_command_success_with_stdout(self, mock_run):
@@ -1439,6 +1511,28 @@ class TestAssistant(unittest.TestCase):
             notes="Terminal output:\nOn branch main\nnothing to commit",
         )
         self.assertIn("task_sh", assistant.load_seen())
+
+    @patch("assistant.mark_task_title_done")
+    @patch("assistant.fetch_todoist_tasks")
+    @patch("assistant.fetch_tasks")
+    @patch("assistant.run_terminal_command")
+    def test_sync_routes_terminal_task_from_dot_run_title(self, mock_run_cmd, mock_fetch, mock_fetch_td, mock_mark_done):
+        mock_fetch.return_value = [
+            {"id": "task_dot_run", "title": "terminal. run ls -l"},
+        ]
+        mock_fetch_td.return_value = {}
+        mock_run_cmd.return_value = "total 12\n-rw-r--r-- file.txt"
+
+        assistant.sync()
+
+        mock_run_cmd.assert_called_once_with("ls -l")
+        mock_mark_done.assert_called_once_with(
+            assistant.TASKLIST,
+            "task_dot_run",
+            "terminal. run ls -l",
+            notes="Terminal output:\ntotal 12\n-rw-r--r-- file.txt",
+        )
+        self.assertIn("task_dot_run", assistant.load_seen())
 
     @patch("assistant.mark_task_title_done")
     @patch("assistant.fetch_todoist_tasks")

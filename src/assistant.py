@@ -152,11 +152,14 @@ OBSIDIAN_ANSWER_HEADER_BARE = "Obsidian answer:\n"
 OBSIDIAN_TRUNCATION_SUFFIX = "\n...[truncated]"
 
 TERMINAL_TRIGGER = re.compile(
-    r"^\s*(?:sh|bash|terminal|cmd|run)\s*[:\-]\s*(.+)$"
-    r"|^\s*(?:terminal|sh|bash|cmd|run)\s*[:\-]?[?!.]*\s*$",
-    re.IGNORECASE
+    r"^\s*(?:terminal|shell)\b"
+    r"|^\s*(?:sh|bash|cmd)\b[\s:.\-,]"
+    r"|^\s*(?:sh|bash|cmd)\s*[:.\-]?[?!.]*\s*$"
+    r"|^\s*run\s*[:.\-,]\s*.+"
+    r"|^\s*run\s*[:.\-]?[?!.]*\s*$",
+    re.IGNORECASE,
 )
-TERMINAL_BARE_LEFTOVERS = {"", "terminal", "sh", "bash", "cmd", "run"}
+TERMINAL_BARE_LEFTOVERS = {"", "terminal", "shell", "sh", "bash", "cmd", "run", "command"}
 TERMINAL_TIMEOUT_SECONDS = 120
 TERMINAL_ANSWER_HEADER = "\n\n--- Terminal output ---\n"
 TERMINAL_ANSWER_HEADER_BARE = "Terminal output:\n"
@@ -174,8 +177,9 @@ HELP_ANSWER_HEADER = "\n\n--- Help ---\n"
 HELP_ANSWER_HEADER_BARE = ""  # HELP_TEXT is self-descriptive; no header needed when notes were empty
 HELP_TEXT = (
     "Here's what you can ask me:\n\n"
-    "Terminal / Shell - start the title with \"sh:\", \"bash:\", \"terminal:\",\n"
-    "  \"cmd:\", or \"run:\" (e.g. \"sh: git status\", \"run: uv run pytest\").\n"
+    "Terminal / Shell - start the title with \"terminal:\", \"sh:\", \"bash:\",\n"
+    "  \"cmd:\", or \"run:\" (e.g. \"terminal. run ls -l\", \"sh: git status\",\n"
+    "  \"run: uv run pytest\", \"terminal: uptime\").\n"
     "  Commands can also go in the notes with title \"Terminal\" or \"sh\".\n"
     "  Output & exit code are appended to the task's notes.\n\n"
     "Walmart cart - start the title with \"walmart\", start it with a buying verb\n"
@@ -634,9 +638,39 @@ def extract_terminal_command(title: str) -> str:
     """Extracts the command part from a Terminal-trigger task title.
     Returns an empty string if the title is bare trigger noise (e.g. 'Terminal', 'sh')."""
     item = re.sub(r"\s+", " ", title).strip()
-    match = re.search(r"^\s*(?:sh|bash|terminal|cmd|run)\s*[:\-]\s*(.+)$", item, re.IGNORECASE)
+
+    # 1. Leading "terminal" or "shell", optionally followed by punctuation and/or "run"/"cmd"/"command"
+    match = re.search(
+        r"^\s*(?:terminal|shell)\b[\s:.\-,]*(?:(?:run|cmd|command)\b[\s:.\-,]*)?(.*)$",
+        item,
+        re.IGNORECASE,
+    )
     if match:
-        return match.group(1).strip()
+        extracted = match.group(1).strip()
+        if extracted.lower() in TERMINAL_BARE_LEFTOVERS:
+            return ""
+        return extracted
+
+    # 2. Leading "sh", "bash", "cmd", optionally followed by punctuation and/or "run"
+    match = re.search(
+        r"^\s*(?:sh|bash|cmd)\b[\s:.\-,]*(?:run\b[\s:.\-,]*)?(.*)$",
+        item,
+        re.IGNORECASE,
+    )
+    if match:
+        extracted = match.group(1).strip()
+        if extracted.lower() in TERMINAL_BARE_LEFTOVERS:
+            return ""
+        return extracted
+
+    # 3. Leading "run" with explicit separator (: - . ,)
+    match = re.search(r"^\s*run\s*[:.\-,]\s*(.*)$", item, re.IGNORECASE)
+    if match:
+        extracted = match.group(1).strip()
+        if extracted.lower() in TERMINAL_BARE_LEFTOVERS:
+            return ""
+        return extracted
+
     return ""
 
 
@@ -1296,7 +1330,16 @@ What is possible:
      Walmart shopping cart, completely bypassing Todoist. A stray mention
      ("Call Walmart") does not trigger it.
 
-  3. Obsidian Vault Q&A Routing:
+  3. Terminal / Shell Command Execution:
+     Titles starting with "terminal", "shell", "sh", "bash", "cmd", or "run:"
+     (e.g. "terminal. run ls -l", "sh: git status", "run: uv run pytest")
+     have their command executed via subprocess. Output, error streams,
+     and exit codes are captured and appended to the Google Task's notes/description
+     (original notes preserved). If the title is a bare trigger ("Terminal", "sh"),
+     the command can be placed directly in the task's notes.
+     Bypasses Todoist and Walmart.
+
+  4. Obsidian Vault Q&A Routing:
      Titles starting with "obsidian"/"ask obsidian", or mentioning
      "obsidian vault"/"obsidian notes", have the rest of the
      title (and/or notes) treated as a question, answered by running
@@ -1305,17 +1348,17 @@ What is possible:
      Bypasses both Todoist and Walmart. If no question is present yet,
      the task is left unprocessed for a later poll rather than failed.
 
-  4. Help:
+  5. Help:
      A task titled just "help" or "what can I ask you" gets a guide to
      all the routes above appended to its notes (original notes preserved),
      instead of being routed anywhere.
 
-  5. Automatic Authentication Recovery:
+  6. Automatic Authentication Recovery:
      If the Google Workspace CLI (gws) encounters authentication or permission
      issues, the assistant automatically prompts you to log in and re-authorize
      the 'tasks' scope.
 
-  6. Idempotency & De-duplication:
+  7. Idempotency & De-duplication:
      The assistant tracks processed task IDs in state.json and persists changes
      after each successfully processed task, preventing duplicates and ensuring
      runs are always safe to retry if interrupted.
