@@ -4,4 +4,4 @@
 # catch up on intervals missed while the machine was asleep; prefer launchd.
 #
 # Every 15 minutes:
-*/15 * * * * /path/to/google-tasks-assistant/run.sh >> /tmp/gtasks-todoist.log 2>&1
+*/15 * * * * /path/to/google-tasks-assistant/run.sh >> /tmp/gtasks-assistant.log 2>&1

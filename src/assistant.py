@@ -36,7 +36,7 @@ class GwsAuthError(RuntimeError):
 
 STATE_FILE = Path(__file__).parent.parent / "state.json"
 LOCK_FILE = Path(__file__).parent.parent / "assistant.lock"
-TASKLIST = "@default"  # "My Tasks" list ID
+TASKLIST = os.environ.get("TASKLIST_ID", "@default")  # "@default" is Google Tasks API's primary "My Tasks" list alias
 # Every `gws`/`td` call gets this; a hung CLI would otherwise block the whole run
 # with no launchd recovery. Walmart and Obsidian have their own, longer budgets.
 CLI_TIMEOUT_SECONDS = 60
@@ -44,7 +44,10 @@ CLI_TIMEOUT_SECONDS = 60
 # `nextPageToken` that never clears cannot spin the poll forever (each page is its
 # own `gws` call, so an unbounded loop burns CLI_TIMEOUT_SECONDS per iteration).
 MAX_PAGES = 100
-WALMART_SCRIPT = "~/dev/automation/claude-chrome-walmart/walmart_cart.applescript"
+WALMART_SCRIPT = os.environ.get(
+    "WALMART_SCRIPT",
+    str(Path.home() / "dev/automation/claude-chrome-walmart/walmart_cart.applescript"),
+)
 WALMART_TIMEOUT_SECONDS = 120
 # subprocess's `timeout` uses a monotonic clock, which pauses across macOS sleep -
 # so a run spanning a system sleep can return a "clean" result after several real
@@ -123,7 +126,10 @@ WALMART_NON_SPLIT_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-OBSIDIAN_VAULT_DIR = "~/Google Drive/My Drive/ObsidianVault"
+OBSIDIAN_VAULT_DIR = os.environ.get(
+    "OBSIDIAN_VAULT_DIR",
+    str(Path.home() / "Google Drive/My Drive/ObsidianVault"),
+)
 OBSIDIAN_TIMEOUT_SECONDS = 240  # ~10x the observed ~23s baseline; single attempt, no retry loop
 OBSIDIAN_MAX_BUDGET_USD = 2.00  # ~2.4x the observed ~$0.82 baseline; passed to `claude -p --max-budget-usd`
 # Pinned so the model can't drift with the user's global ~/.claude/settings.json (which is "opus":

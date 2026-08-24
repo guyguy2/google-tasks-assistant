@@ -1,29 +1,33 @@
 import sys
 from pathlib import Path
 
-plist_template = """<?xml version="1.0" encoding="UTF-8"?>
+project_root = Path(__file__).resolve().parent.parent
+run_sh_path = project_root / "run.sh"
+logs_dir = project_root / "logs"
+
+plist_template = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.guy.gtasks-todoist</string>
+    <string>com.user.google-tasks-assistant</string>
 
     <key>ProgramArguments</key>
     <array>
-        <string>/path/to/google-tasks-assistant/run.sh</string>
+        <string>{run_sh_path}</string>
     </array>
 
     <key>RunAtLoad</key>
     <true/>
 
     <key>StandardOutPath</key>
-    <string>/path/to/google-tasks-assistant/logs/launchd-out.log</string>
+    <string>{logs_dir}/launchd-out.log</string>
     <key>StandardErrorPath</key>
-    <string>/path/to/google-tasks-assistant/logs/launchd-err.log</string>
+    <string>{logs_dir}/launchd-err.log</string>
 
     <key>StartCalendarInterval</key>
     <array>
-{intervals}    </array>
+{{intervals}}    </array>
 </dict>
 </plist>
 """
@@ -52,10 +56,11 @@ for weekday in range(1, 6):
 formatted_intervals = "\n".join(intervals)
 plist_content = plist_template.format(intervals=formatted_intervals + "\n")
 
-dest_path = Path("~/Library/LaunchAgents/com.guy.gtasks-todoist.plist")
+dest_path = Path.home() / "Library/LaunchAgents/com.user.google-tasks-assistant.plist"
 try:
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     dest_path.write_text(plist_content, encoding="utf-8")
     print(f"Successfully generated plist at {dest_path}")
 except Exception as e:
     sys.exit(f"Failed to generate plist: {e}")
+
