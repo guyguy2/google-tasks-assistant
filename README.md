@@ -8,6 +8,23 @@ A minimalist, zero-third-party-dependency personal automation assistant in pure 
 - 🧠 **Obsidian Vault Q&A**: Answers questions against your local Obsidian vault using headless Claude Code (`claude -p`).
 - ℹ️ **Help Guide**: Generates an interactive route cheatsheet in the task notes when asked.
 
+```mermaid
+flowchart TD
+    GT[📱 Google Tasks<br>Voice / Android / Web] -->|gws tasks| Router{🔀 Intent Router<br>assistant.py}
+
+    Router -->|default / Todoist:| TD[📋 Todoist<br>Sync & Smart Merge]
+    Router -->|terminal / sh / run| SH[💻 Terminal Execution<br>Run Shell Command]
+    Router -->|walmart / add to cart| WM[🛒 Walmart Cart<br>Chrome AppleScript]
+    Router -->|obsidian / ask obsidian| OB[🧠 Obsidian Vault<br>claude -p Q&A]
+    Router -->|help| HP[ℹ️ Help Guide<br>Cheatsheet]
+
+    SH -->|append output/exit code| GT
+    OB -->|append answer notes| GT
+    HP -->|append guide notes| GT
+    TD -->|mark title DONE| GT
+    WM -->|mark title DONE| GT
+```
+
 ---
 
 ## ⚡ Routing & Triggers Cheatsheet
