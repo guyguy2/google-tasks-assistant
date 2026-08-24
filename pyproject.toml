@@ -1,5 +1,7 @@
 [project]
-name = "tmp"
+name = "google-tasks-assistant"
 version = "0.1.0"
+description = "Personal automation assistant routing Google Tasks to Todoist, Shell, Walmart, and Obsidian."
+readme = "README.md"
 requires-python = ">=3.13"
 dependencies = []
